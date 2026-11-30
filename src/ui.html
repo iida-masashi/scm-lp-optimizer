@@ -198,6 +198,18 @@
       padding: 18px 24px 48px;
     }
     .screen { display: none; }
+    /* Data entry grid */
+    .data-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+    .data-group { font-size: 11.5px; font-weight: 700; color: var(--text-muted); margin-right: 4px; }
+    .data-tbl-btn.active { background: var(--primary); color: #fff; border-color: var(--primary); }
+    .data-grid-wrap { overflow: auto; max-height: 62vh; border: 1px solid var(--border); }
+    .data-grid { border-collapse: collapse; font-size: 12px; width: 100%; }
+    .data-grid th { position: sticky; top: 0; background: var(--bg-card-sub); border: 1px solid var(--border); padding: 5px 6px; white-space: nowrap; text-align: left; }
+    .data-grid td { border: 1px solid var(--border-subtle); padding: 0; }
+    .data-grid td input { border: none; border-radius: 0; width: 100%; min-width: 96px; padding: 5px 6px; font-size: 12px; background: transparent; }
+    .data-grid td select { border: none; border-radius: 0; width: 100%; font-size: 12px; padding: 4px; }
+    .data-grid td input:focus { background: #fffbeb; }
+    .data-grid td input.invalid { background: var(--danger-bg); }
     .screen.active { display: block; }
     /* KPI Grid */
     .kpi-grid {
@@ -456,6 +468,11 @@
         <option value="basic_2echelon">シナリオ2: 標準2階層ネットワーク (PLANT-A ➔ DC-EAST / 欠品ゼロ)</option>
         <option value="multi_plant_quota">シナリオ3: 2工場・2DC クォータ配分＆多段階BOMケース</option>
       </select>
+      <label style="font-size:11.5px; color:#a1a1aa; font-weight:600;">目的関数:</label>
+      <select id="objectiveSelect" title="コスト最小化 / 利益最大化 (config.profit_maximization)">
+        <option value="cost">コスト最小化</option>
+        <option value="profit">利益最大化</option>
+      </select>
       <label style="font-size:11.5px; color:#a1a1aa; font-weight:600;">ソルバー:</label>
       <select id="solverSelect" title="LP: 高速・双対値あり / MILP: ロット整数・セットアップを厳密に扱う(HiGHS)">
         <option value="lp">LP (Clarabel)</option>
@@ -496,6 +513,9 @@
       3. 自然言語 Q&amp;A・欠品要因診断 (Root-Cause &amp; What-If)
       <span id="badgeDiagCount" class="tab-badge">診断</span>
     </button>
+    <button class="nav-tab" id="tabBtn-data" onclick="switchTab('data')">
+      4. データ入力（マスタ・トランザクション）
+    </button>
   </nav>
 
   <!-- Main Content -->
@@ -507,6 +527,11 @@
     <section id="screen-summary" class="screen active">
       <!-- Top KPI Cards -->
       <div class="kpi-grid" id="summaryKpiGrid"></div>
+
+      <div class="card" id="warningsCard" style="display:none;">
+        <div class="card-title" id="warningsTitle"></div>
+        <div id="warningsList" style="max-height:160px; overflow:auto; font-size:12px; margin-top:6px;"></div>
+      </div>
 
       <!-- Row 1: Production Line Weekly Utilization -->
       <div class="card">
@@ -657,6 +682,37 @@
       </div>
     </section>
 
+    <!-- =====================================================================
+         SCREEN 4: マスタ・トランザクション入力
+         ===================================================================== -->
+    <section id="screen-data" class="screen">
+      <div class="card">
+        <div class="card-title">マスタ・トランザクション入力</div>
+        <div class="card-desc">
+          入力内容はこのブラウザに自動保存されます。「最適化を実行」で入力中のデータをそのまま計算します。
+          * は必須、(利益) は利益最大化でだけ使う項目です。
+        </div>
+        <div class="data-toolbar" style="margin-top:10px;">
+          <button class="btn btn-sm btn-outline" onclick="newDataset()">新規（空データ）</button>
+          <button class="btn btn-sm btn-outline" onclick="loadSavedDataset()">保存データを読込</button>
+          <button class="btn btn-sm btn-outline" onclick="downloadCurrentJson()">全データをJSON保存</button>
+          <label style="font-size:12px;">JSON読込 <input type="file" accept=".json" onchange="uploadJsonFile(event)" /></label>
+          <span id="dataSaveStatus" style="font-size:11.5px; color:var(--text-muted);"></span>
+        </div>
+        <div class="data-toolbar" id="dataTableButtons"></div>
+        <div class="data-toolbar">
+          <input type="text" id="dataFilter" placeholder="絞り込み（部分一致）" oninput="dataPage = 0; renderDataGrid()" />
+          <button class="btn btn-sm btn-outline" onclick="addDataRow()">行を追加</button>
+          <button class="btn btn-sm btn-outline" onclick="exportCsv()">CSV出力</button>
+          <label style="font-size:12px;">CSV読込（表を置き換え） <input type="file" accept=".csv" onchange="importCsv(event)" /></label>
+          <button class="btn btn-sm btn-outline" onclick="pageData(-1)">前へ</button>
+          <button class="btn btn-sm btn-outline" onclick="pageData(1)">次へ</button>
+          <span id="dataPageInfo" style="font-size:11.5px; color:var(--text-muted);"></span>
+        </div>
+        <div class="data-grid-wrap"><table class="data-grid" id="dataGrid"></table></div>
+      </div>
+    </section>
+
   </main>
 
   <script>
@@ -668,7 +724,11 @@
       try {
         const res = await fetch('/examples');
         EXAMPLES = await res.json();
-        await loadSelectedScenario();
+        // Saved input wins over the sample scenario, so that editing cannot overwrite it unseen.
+        let saved = null;
+        try { saved = localStorage.getItem(STORAGE_KEY); } catch (e) { /* storage unavailable */ }
+        if (saved) await loadSavedDataset();
+        else await loadSelectedScenario();
       } catch (e) {
         console.error('Initialization error:', e);
       }
@@ -682,8 +742,9 @@
       const key = document.getElementById('scenarioSelect').value;
       if (!EXAMPLES[key]) return;
       currentRequest = JSON.parse(JSON.stringify(EXAMPLES[key]));
-      document.getElementById('solverSelect').value = (currentRequest.config && currentRequest.config.solver) || 'lp';
+      syncSelectors(currentRequest);
       document.getElementById('requestJsonArea').value = JSON.stringify(currentRequest, null, 2);
+      renderDataTab();
       await runOptimization();
     }
 
@@ -695,8 +756,10 @@
         try {
           const parsed = JSON.parse(e.target.result);
           currentRequest = parsed;
-          document.getElementById('solverSelect').value = (parsed.config && parsed.config.solver) || 'lp';
+          syncSelectors(parsed);
           document.getElementById('requestJsonArea').value = JSON.stringify(parsed, null, 2);
+          saveDataset();
+          renderDataTab();
           await runOptimization();
         } catch (err) {
           alert('JSONのパースに失敗しました: ' + err.message);
@@ -714,7 +777,16 @@
     }
 
     function switchTab(tabId) {
-      ['summary', 'psi', 'qa'].forEach(id => {
+      if (tabId === 'data') {
+        try {
+          currentRequest = JSON.parse(document.getElementById('requestJsonArea').value);
+        } catch (err) {
+          alert('入力JSONの構文エラー: ' + err.message);
+          return;
+        }
+        renderDataTab();
+      }
+      ['summary', 'psi', 'qa', 'data'].forEach(id => {
         document.getElementById('screen-' + id).classList.toggle('active', id === tabId);
         document.getElementById('tabBtn-' + id).classList.toggle('active', id === tabId);
       });
@@ -733,6 +805,13 @@
 
       currentRequest.config = currentRequest.config || {};
       currentRequest.config.solver = document.getElementById('solverSelect').value;
+      currentRequest.config.profit_maximization = document.getElementById('objectiveSelect').value === 'profit';
+      const missing = findMissingRequired(currentRequest);
+      if (missing) {
+        alert('必須項目が未入力です: ' + missing);
+        pill.textContent = 'INPUT ERROR';
+        return;
+      }
       document.getElementById('requestJsonArea').value = JSON.stringify(currentRequest, null, 2);
 
       try {
@@ -748,7 +827,7 @@
           return;
         }
         currentResponse = data;
-        pill.textContent = `OPTIMAL (${data.elapsed_ms} ms)`;
+        pill.textContent = `OPTIMAL (${data.elapsed_ms} ms) ${currentRequest.config.profit_maximization ? '利益最大化' : 'コスト最小化'}`;
         renderAllScreens();
       } catch (err) {
         pill.textContent = 'NET ERROR';
@@ -772,6 +851,7 @@
       db.textContent = `${diagCount} 件`;
       db.className = 'tab-badge' + (totalShortage > 0 ? ' danger' : '');
 
+      renderWarnings();
       renderSummaryScreen();
       populatePsiFilters();
       renderPsiScreen();
@@ -1525,6 +1605,293 @@
       return escapeHtml(text)
         .replace(/\*\*(.+?)\*\*/g, '<b>$1</b>')
         .replace(/`(.+?)`/g, '<code>$1</code>');
+    }
+
+    // =========================================================================
+    // SCREEN 4: マスタ・トランザクション入力
+    // =========================================================================
+    // [key, type, flag] type: s=text n=number i=integer b=boolean / flag: r=required p=profit only
+    const DATA_TABLES = [
+      { key: 'item_locations', group: 'マスタ', label: '拠点×品目', cols: [
+        ['location','s','r'], ['sku','s','r'], ['can_procure','b'], ['production_lt','i'], ['safety_lt_weeks','i'],
+        ['min_production_qty','i'], ['production_lot_size','i'], ['min_procurement_qty','i'], ['purchase_lot_size','i'],
+        ['weekly_procurement_capacity','n'], ['procurement_lt_weeks','i'], ['safety_stock_weeks','n'],
+        ['excess_inventory_buffer_ratio','n'], ['price','n'], ['variable_selling_cost','n','p'], ['cost','n'],
+        ['variable_cost','n','p'], ['procurement_unit_cost','n'], ['variable_manufacturing_cost','n'],
+        ['terminal_inventory_value','n','p'], ['setup_cost','n'], ['setup_time_hours','n'],
+        ['min_remaining_shelf_life_weeks','i']] },
+      { key: 'locations', group: 'マスタ', label: '拠点', cols: [
+        ['location','s','r'], ['holding_cost','n'], ['holding_cost_rate','n'], ['max_storage_capacity','n'],
+        ['allocation_priority','i'], ['storage_capacity_uom','s']] },
+      { key: 'lines', group: 'マスタ', label: '製造ライン', cols: [
+        ['location','s','r'], ['line_id','s','r'], ['max_capacity','n','r'], ['available_hours_per_week','n']] },
+      { key: 'bom', group: 'マスタ', label: 'BOM', cols: [
+        ['target_location','s','r'], ['parent_sku','s','r'], ['child_sku','s','r'], ['quantity','n','r'], ['line_id','s'],
+        ['rate_per_hour','n'], ['yield_rate','n'], ['scrap_rate','n'], ['valid_from','s'], ['valid_to','s']] },
+      { key: 'transport_routes', group: 'マスタ', label: '輸送ルート', cols: [
+        ['from_location','s','r'], ['to_location','s','r'], ['sku','s','r'], ['transport_lt','i'],
+        ['transport_cost_per_unit','n'], ['min_shipping_qty','i'], ['shipping_lot_size','i'], ['quota_pct','n']] },
+      { key: 'line_eligibility', group: 'マスタ', label: '代替ライン', cols: [
+        ['location','s','r'], ['sku','s','r'], ['line_id','s','r'], ['efficiency_rate','n']] },
+      { key: 'uom_factors', group: 'マスタ', label: '単位換算', cols: [
+        ['sku','s','r'], ['uom','s','r'], ['factor','n','r']] },
+      { key: 'facts', group: 'トランザクション', label: '週次計画・需要', cols: [
+        ['location','s','r'], ['sku','s','r'], ['week_start','s','r'], ['sales_qty','n'], ['unit_price','n','p'],
+        ['dependent_demand_qty','n'], ['production_qty','i'], ['replenishment_qty','i'], ['order_release_qty','i'],
+        ['safety_stock_weeks','n'], ['production_fence_weeks','i'], ['replenishment_fence_weeks','i'], ['is_fixed','b']] },
+      { key: 'init_inventory', group: 'トランザクション', label: '期首在庫', cols: [
+        ['location','s','r'], ['sku','s','r'], ['qty','n','r']] },
+      { key: 'init_lots', group: 'トランザクション', label: '期首ロット', cols: [
+        ['location','s','r'], ['sku','s','r'], ['qty','n','r'], ['expiry_week','s']] },
+      { key: 'scheduled_receipts', group: 'トランザクション', label: '入荷予定', cols: [
+        ['location','s','r'], ['sku','s','r'], ['due_week','s','r'], ['qty','n','r']] },
+      { key: 'capacity_overrides', group: 'トランザクション', label: '週別能力', cols: [
+        ['location','s','r'], ['line_id','s','r'], ['week_start','s','r'], ['max_capacity','n','r']] },
+    ];
+    const STORAGE_KEY = 'scm-lp-optimizer.request';
+    const PAGE_SIZE = 200;
+    let dataTableKey = 'item_locations';
+    let dataPage = 0;
+
+    function syncSelectors(req) {
+      const cfg = req.config || {};
+      document.getElementById('solverSelect').value = cfg.solver || 'lp';
+      document.getElementById('objectiveSelect').value = cfg.profit_maximization ? 'profit' : 'cost';
+    }
+
+    function renderWarnings() {
+      const list = currentResponse.warnings || [];
+      document.getElementById('warningsCard').style.display = list.length ? '' : 'none';
+      document.getElementById('warningsTitle').textContent = `警告 ${list.length} 件`;
+      document.getElementById('warningsList').innerHTML = list.map(w =>
+        `<div>• [${escapeHtml(w.code)}] ${escapeHtml([w.location, w.sku, w.week].filter(Boolean).join(' / '))} ${escapeHtml(w.message)}</div>`
+      ).join('');
+    }
+
+    function attrEscape(v) {
+      return String(v === undefined || v === null ? '' : v)
+        .replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    function currentTable() { return DATA_TABLES.find(t => t.key === dataTableKey); }
+
+    function tableRows() {
+      if (!currentRequest) currentRequest = { facts: [] };
+      if (!Array.isArray(currentRequest[dataTableKey])) currentRequest[dataTableKey] = [];
+      return currentRequest[dataTableKey];
+    }
+
+    // Returns undefined for an empty cell (the key is then omitted) and null for an invalid value.
+    function parseCell(type, text) {
+      const v = text.trim();
+      if (v === '') return undefined;
+      if (type === 's') return v;
+      if (type === 'b') {
+        if (['true','1','yes'].includes(v.toLowerCase())) return true;
+        if (['false','0','no'].includes(v.toLowerCase())) return false;
+        return null;
+      }
+      const n = Number(v);
+      if (!Number.isFinite(n) || (type === 'i' && !Number.isInteger(n))) return null;
+      return n;
+    }
+
+    function commitData() {
+      document.getElementById('requestJsonArea').value = JSON.stringify(currentRequest, null, 2);
+      saveDataset();
+      renderDataButtons();
+    }
+
+    function saveDataset() {
+      const status = document.getElementById('dataSaveStatus');
+      try {
+        localStorage.setItem(STORAGE_KEY, document.getElementById('requestJsonArea').value);
+        status.textContent = 'ブラウザに保存しました ' + new Date().toLocaleTimeString();
+      } catch (e) {
+        status.textContent = 'ブラウザ保存に失敗しました。JSON保存を使ってください。';
+      }
+    }
+
+    async function loadSavedDataset() {
+      let saved = null;
+      try { saved = localStorage.getItem(STORAGE_KEY); } catch (e) { /* storage unavailable */ }
+      if (!saved) { alert('保存データがありません。'); return; }
+      currentRequest = JSON.parse(saved);
+      syncSelectors(currentRequest);
+      document.getElementById('requestJsonArea').value = saved;
+      dataPage = 0;
+      renderDataTab();
+      await runOptimization();
+    }
+
+    function newDataset() {
+      if (!confirm('画面のデータをすべて空にします（ブラウザの保存データは次の編集まで残ります）。よろしいですか？')) return;
+      currentRequest = { config: (currentRequest && currentRequest.config) || {}, facts: [] };
+      document.getElementById('requestJsonArea').value = JSON.stringify(currentRequest, null, 2);
+      dataPage = 0;
+      renderDataTab();
+    }
+
+    function renderDataTab() {
+      renderDataButtons();
+      renderDataGrid();
+    }
+
+    function renderDataButtons() {
+      let html = '', group = '';
+      DATA_TABLES.forEach(t => {
+        if (t.group !== group) { group = t.group; html += `<span class="data-group">${group}:</span>`; }
+        const count = ((currentRequest && currentRequest[t.key]) || []).length;
+        html += `<button class="btn btn-sm btn-outline data-tbl-btn${t.key === dataTableKey ? ' active' : ''}" onclick="selectDataTable('${t.key}')">${t.label} (${count})</button>`;
+      });
+      document.getElementById('dataTableButtons').innerHTML = html;
+    }
+
+    function selectDataTable(key) {
+      dataTableKey = key;
+      dataPage = 0;
+      document.getElementById('dataFilter').value = '';
+      renderDataTab();
+    }
+
+    function pageData(step) {
+      dataPage = Math.max(0, dataPage + step);
+      renderDataGrid();
+    }
+
+    function renderDataGrid() {
+      const table = currentTable();
+      const rows = tableRows();
+      const q = document.getElementById('dataFilter').value.trim().toLowerCase();
+      const hits = rows.map((row, i) => i)
+        .filter(i => !q || table.cols.some(c => String(rows[i][c[0]] ?? '').toLowerCase().includes(q)));
+      const pages = Math.max(1, Math.ceil(hits.length / PAGE_SIZE));
+      dataPage = Math.min(dataPage, pages - 1);
+      document.getElementById('dataPageInfo').textContent = `${hits.length} 行 / ${dataPage + 1} / ${pages} ページ`;
+
+      const head = table.cols.map(c => `<th>${c[0]}${c[2] === 'r' ? ' *' : ''}${c[2] === 'p' ? ' (利益)' : ''}</th>`).join('');
+      const body = hits.slice(dataPage * PAGE_SIZE, (dataPage + 1) * PAGE_SIZE).map(i => {
+        const cells = table.cols.map(([key, type]) => {
+          const v = rows[i][key];
+          if (type === 'b') {
+            const sel = x => (v === x ? ' selected' : '');
+            return `<td><select onchange="editDataCell(${i}, '${key}', this)"><option value=""></option><option value="true"${sel(true)}>true</option><option value="false"${sel(false)}>false</option></select></td>`;
+          }
+          return `<td><input type="text" value="${attrEscape(v)}" onchange="editDataCell(${i}, '${key}', this)" /></td>`;
+        }).join('');
+        return `<tr>${cells}<td><button class="btn btn-sm btn-outline" onclick="deleteDataRow(${i})">削除</button></td></tr>`;
+      }).join('');
+      document.getElementById('dataGrid').innerHTML = `<thead><tr>${head}<th></th></tr></thead><tbody>${body}</tbody>`;
+    }
+
+    function editDataCell(i, key, el) {
+      const type = currentTable().cols.find(c => c[0] === key)[1];
+      const value = parseCell(type, el.value);
+      el.classList.toggle('invalid', value === null);
+      if (value === null) return;
+      if (value === undefined) delete tableRows()[i][key];
+      else tableRows()[i][key] = value;
+      commitData();
+    }
+
+    function addDataRow() {
+      document.getElementById('dataFilter').value = '';
+      const row = {};
+      currentTable().cols.filter(c => c[2] === 'r' && c[1] === 's').forEach(c => { row[c[0]] = ''; });
+      tableRows().push(row);
+      dataPage = Math.floor((tableRows().length - 1) / PAGE_SIZE);
+      commitData();
+      renderDataGrid();
+    }
+
+    function deleteDataRow(i) {
+      tableRows().splice(i, 1);
+      commitData();
+      renderDataGrid();
+    }
+
+    function findMissingRequired(req) {
+      for (const table of DATA_TABLES) {
+        const rows = req[table.key] || [];
+        for (let i = 0; i < rows.length; i++) {
+          const col = table.cols.find(c => c[2] === 'r' && (rows[i][c[0]] === undefined || rows[i][c[0]] === ''));
+          if (col) return `${table.label} ${i + 1} 行目の ${col[0]}`;
+        }
+      }
+      return null;
+    }
+
+    function parseCsv(text) {
+      const out = [];
+      let row = [], cell = '', quoted = false;
+      const src = text.replace(/^﻿/, '');
+      for (let i = 0; i < src.length; i++) {
+        const ch = src[i];
+        if (quoted) {
+          if (ch === '"' && src[i + 1] === '"') { cell += '"'; i++; }
+          else if (ch === '"') quoted = false;
+          else cell += ch;
+        } else if (ch === '"') quoted = true;
+        else if (ch === ',') { row.push(cell); cell = ''; }
+        else if (ch === '\n' || ch === '\r') {
+          if (ch === '\r' && src[i + 1] === '\n') i++;
+          row.push(cell); out.push(row); row = []; cell = '';
+        } else cell += ch;
+      }
+      if (cell !== '' || row.length) { row.push(cell); out.push(row); }
+      return out.filter(r => r.some(c => c.trim() !== ''));
+    }
+
+    function exportCsv() {
+      const table = currentTable();
+      const quote = v => {
+        const s = v === undefined || v === null ? '' : String(v);
+        return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+      };
+      const keys = table.cols.map(c => c[0]);
+      const lines = [keys.join(',')].concat(tableRows().map(r => keys.map(k => quote(r[k])).join(',')));
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob(['﻿' + lines.join('\r\n') + '\r\n'], { type: 'text/csv' }));
+      a.download = table.key + '.csv';
+      a.click();
+    }
+
+    function importCsv(event) {
+      const input = event.target;
+      const file = input.files[0];
+      if (!file) return;
+      const table = currentTable();
+      const reader = new FileReader();
+      reader.onload = e => {
+        input.value = '';
+        const data = parseCsv(e.target.result);
+        if (!data.length) { alert('CSVが空です。'); return; }
+        const header = data[0].map(h => h.trim());
+        const unknown = header.filter(h => !table.cols.some(c => c[0] === h));
+        const lacking = table.cols.filter(c => c[2] === 'r' && !header.includes(c[0])).map(c => c[0]);
+        if (unknown.length || lacking.length) {
+          alert(`CSVの列が「${table.label}」と一致しません。\n不明な列: ${unknown.join(', ') || 'なし'}\n不足している必須列: ${lacking.join(', ') || 'なし'}`);
+          return;
+        }
+        const errors = [];
+        const rows = data.slice(1).map((cells, n) => {
+          const row = {};
+          header.forEach((key, j) => {
+            const col = table.cols.find(c => c[0] === key);
+            const value = parseCell(col[1], cells[j] || '');
+            if (value === null) errors.push(`${n + 2} 行目 ${key}: ${cells[j]}`);
+            else if (value !== undefined) row[key] = value;
+          });
+          return row;
+        });
+        if (errors.length) { alert('読み込めない値があるため中止しました:\n' + errors.slice(0, 5).join('\n')); return; }
+        if (tableRows().length && !confirm(`「${table.label}」の ${tableRows().length} 行を ${rows.length} 行で置き換えます。よろしいですか？`)) return;
+        currentRequest[table.key] = rows;
+        dataPage = 0;
+        commitData();
+        renderDataGrid();
+      };
+      reader.readAsText(file, 'utf-8');
     }
 
     window.addEventListener('DOMContentLoaded', initApp);

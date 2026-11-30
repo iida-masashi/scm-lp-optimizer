@@ -51,12 +51,16 @@ gcloud run deploy "${SERVICE_NAME}" \
 ```
 
 > **本番運用時の推奨設定**:
+> - `--allow-unauthenticated` では、URL を知る誰でも Web コンソールと API を使えます。`GEMINI_API_KEY` を設定する場合は認証を必須にしてください。
+> - データ入力画面の内容は利用者のブラウザにだけ保存され、サーバーには残りません。
 > - 認証を必須にする場合は `--allow-unauthenticated` の代わりに `--no-allow-unauthenticated` を指定し、呼び出し元（Python バックエンド等）のサービスアカウントに `roles/run.invoker` 権限を付与してください。
 > - 大規模な多期間モデルを同時に複数リクエスト処理する場合は、`--cpu=4 --memory=4Gi` へのスケールアップを推奨します。
 
 ---
 
 ## 3. Python からの呼び出し実装例
+
+目的関数は入力 JSON の `config.profit_maximization` で選びます（`false`: コスト最小化（既定）、`true`: 利益最大化）。CLI では `--objective cost|profit` で上書きできます。必要な項目は [README 5.3](../README.md#53-利益最大化とコスト最小化の必要項目-対比表) を参照してください。
 
 ### 3.1 REST API (`scm-lp-server` / Cloud Run) を呼び出す場合
 
@@ -98,7 +102,7 @@ from pathlib import Path
 payload = json.loads(Path("examples/basic_2echelon_request.json").read_text(encoding="utf-8"))
 
 proc = subprocess.run(
-    ["./target/release/scm-lp-cli"],
+    ["./target/release/scm-lp-cli", "--objective", "profit"],
     input=json.dumps(payload).encode("utf-8"),
     capture_output=True,
     check=True,

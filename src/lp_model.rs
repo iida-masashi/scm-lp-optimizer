@@ -2,7 +2,9 @@ use crate::graph::{
     assert_uniform_weekly_axis, bucket_receipts_by_week, compute_safety_stock_target,
     propagate_downstream_demand, supplier_to_consumer_order, BomWindows,
 };
-use crate::lookups::{build_capacity_calendar, build_master_lookups, CapacityCalendar, MasterLookups};
+use crate::lookups::{
+    apply_profit_masters, build_capacity_calendar, build_master_lookups, CapacityCalendar, MasterLookups,
+};
 use crate::schema::{
     FactRow, ModelWarning, OptimizeRequestPayload, OptimizerError, SolverConfig,
 };
@@ -201,6 +203,143 @@ pub fn compute_value_added_costs(lookups: &MasterLookups) -> HashMap<(String, St
         .collect()
 }
 
+/// Selling price less `variable_selling_cost`, floored at 0.
+fn net_price(model: &LpModel, key: &(String, String), price: f64) -> f64 {
+    (price - model.lookups.selling_cost_map.get(key).copied().unwrap_or(0.0)).max(0.0)
+}
+
+/// The `unit_price` of pair `p` in week `t`, if the facts row has one.
+fn weekly_price(model: &LpModel, p: usize, t: usize) -> Option<f64> {
+    let pair = &model.all_pairs[p];
+    let key = (pair.location.clone(), pair.sku.clone(), model.weeks[t].clone());
+    model.facts_lookup.get(&key).and_then(|r| r.unit_price)
+}
+
+/// Cost of one unit short in week `t`: in profit maximization a weekly `unit_price` wins over the
+/// item-level coefficient.
+fn shortage_cost_at(model: &LpModel, p: usize, t: usize, cfg: &SolverConfig, item: f64) -> f64 {
+    if !cfg.profit_maximization {
+        return item;
+    }
+    let pair = &model.all_pairs[p];
+    let key = (pair.location.clone(), pair.sku.clone());
+    weekly_price(model, p, t).map_or(item, |price| net_price(model, &key, price))
+}
+
+/// Profit maximization: ceiling of the weekly safety-stock penalty. The penalty is a policy weight,
+/// not money, so even summed over the whole horizon it stays at half of the thinnest positive unit
+/// margin (net price - supply unit cost) of any priced demand. Global rather than per pair, because
+/// one item's safety stock competes for the capacity of another item's sales.
+fn profit_ss_penalty_cap(
+    model: &LpModel,
+    cfg: &SolverConfig,
+    costs: &[PairCost],
+    supply: &[f64],
+) -> f64 {
+    if !cfg.profit_maximization {
+        return f64::INFINITY;
+    }
+    let mut thinnest = f64::INFINITY;
+    for (p, pair) in model.all_pairs.iter().enumerate() {
+        let priced = model.lookups.price_map.contains_key(&(pair.location.clone(), pair.sku.clone()));
+        for t in 0..model.t_len {
+            if model.demand[p][t] <= 0.0 || !(priced || weekly_price(model, p, t).is_some()) {
+                continue;
+            }
+            let margin = shortage_cost_at(model, p, t, cfg, costs[p].shortage) - supply[p];
+            if margin > 0.0 {
+                thinnest = thinnest.min(margin);
+            }
+        }
+    }
+    0.5 * thinnest / model.t_len as f64
+}
+
+/// Data-quality warnings for the profit objective: places where a placeholder from `config` enters
+/// the objective as if it were money, mixed cost bases, and capped ending-inventory values.
+pub fn profit_warnings(model: &LpModel, cfg: &SolverConfig) -> Vec<ModelWarning> {
+    let mut out = Vec::new();
+    if !cfg.profit_maximization {
+        return out;
+    }
+    let lk = &model.lookups;
+    let warn = |code: &str, key: &(String, String), message: String| ModelWarning {
+        code: code.to_string(),
+        location: Some(key.0.clone()),
+        sku: Some(key.1.clone()),
+        week: None,
+        message,
+    };
+    let costs: Vec<PairCost> = (0..model.n).map(|p| compute_pair_cost(model, p, cfg, 0)).collect();
+    let supply = compute_supply_unit_costs(model, &costs);
+
+    for (p, pair) in model.all_pairs.iter().enumerate() {
+        let key = (pair.location.clone(), pair.sku.clone());
+        let cost = lk.cost_map.get(&key);
+        let mut missing: Vec<&str> = Vec::new();
+        if !lk.price_map.contains_key(&key)
+            && (0..model.t_len).any(|t| model.demand[p][t] > 0.0 && weekly_price(model, p, t).is_none())
+        {
+            missing.push("price / unit_price");
+        }
+        if pair.can_produce && cost.is_none() {
+            missing.push("variable_cost / cost");
+        }
+        if pair.can_procure && cost.is_none() && !lk.procurement_cost_map.contains_key(&key) {
+            missing.push("procurement_unit_cost");
+        }
+        if pair.can_replenish
+            && lk.transport_list.iter().any(|r| {
+                r.to_location == pair.location
+                    && r.sku == pair.sku
+                    && r.transport_cost_per_unit.unwrap_or(0.0) <= 0.0
+            })
+        {
+            missing.push("transport_cost_per_unit");
+        }
+        let rate_holding = lk.location_holding_rate.contains_key(&pair.location) && cost.is_some();
+        if !rate_holding && !lk.location_holding_cost.contains_key(&pair.location) {
+            missing.push("holding_cost_rate / holding_cost");
+        }
+        if !missing.is_empty() {
+            out.push(warn(
+                "missing_cost_master",
+                &key,
+                format!("利益計算に使う項目が未設定のため、config の既定値で代用しました: {}", missing.join(", ")),
+            ));
+        }
+        if let Some(&tv) = lk.terminal_value_map.get(&key) {
+            let cap = 0.99 * supply[p];
+            if tv > cap {
+                out.push(warn(
+                    "terminal_value_capped",
+                    &key,
+                    format!("terminal_inventory_value {tv} は供給単位コストの99% ({cap:.4}) に制限しました。"),
+                ));
+            }
+        }
+    }
+
+    let mut mixed: BTreeSet<(String, String)> = BTreeSet::new();
+    for r in &lk.bom_list {
+        let parent = (r.target_location.clone(), r.parent_sku.clone());
+        let child = (r.target_location.clone(), r.child_sku.clone());
+        let var = |k: &(String, String)| lk.variable_cost_map.contains_key(k);
+        let std_only = |k: &(String, String)| !var(k) && lk.cost_map.contains_key(k);
+        if (var(&parent) && std_only(&child)) || (var(&child) && std_only(&parent)) {
+            mixed.insert(parent);
+        }
+    }
+    for parent in mixed {
+        out.push(warn(
+            "mixed_cost_basis",
+            &parent,
+            "親品目と子部品で variable_cost と標準原価 cost が混在し、付加価値コストがずれる可能性があります。".to_string(),
+        ));
+    }
+    out
+}
+
 /// `compute_pair_cost_coeffs` for one `(location, sku)` pair.
 pub fn compute_pair_cost(model: &LpModel, p: usize, cfg: &SolverConfig, max_prio: i64) -> PairCost {
     let pair = &model.all_pairs[p];
@@ -235,12 +374,13 @@ pub fn compute_pair_cost(model: &LpModel, p: usize, cfg: &SolverConfig, max_prio
         .unwrap_or(cfg.procurement_cost);
     let sku_price = model.lookups.price_map.get(&key).copied();
     let mut shortage = match sku_price {
-        Some(sp) if cfg.profit_maximization => sp,
+        Some(sp) if cfg.profit_maximization => net_price(model, &key, sp),
         Some(sp) => sp.max(cfg.shortage_penalty),
         None => cfg.shortage_penalty,
     };
     if let Some(&ap) = model.lookups.allocation_priority_map.get(&pair.location) {
-        if max_prio > 0 {
+        // Not money, so it would distort the profit objective.
+        if max_prio > 0 && !cfg.profit_maximization {
             shortage *= 1.0 + 0.05 * ((max_prio - ap + 1).max(0) as f64);
         }
     }
@@ -333,6 +473,9 @@ pub fn build_lp_model(req: &OptimizeRequestPayload) -> Result<Option<LpModel>, O
     // Opening inventory defaults to the sum of the initial lots when no `init_inventory` row exists
     // (openSCM derives it from `inventory_lots`).
     let mut lookups = lookups;
+    if req.config.profit_maximization {
+        apply_profit_masters(&mut lookups);
+    }
     let mut lot_sum: HashMap<(String, String), f64> = HashMap::new();
     for l in &req.init_lots {
         if l.qty > 0.0 {
@@ -834,6 +977,11 @@ pub fn apply_relax_firm(model: &LpModel, cfg: &SolverConfig, lp: &mut Formulated
     for pr in model.lookups.price_map.values() {
         max_shortage = max_shortage.max(*pr);
     }
+    if cfg.profit_maximization {
+        for pr in model.facts_lookup.values().filter_map(|r| r.unit_price) {
+            max_shortage = max_shortage.max(pr);
+        }
+    }
     let firm_reward = 10.0 * max_shortage;
     let mut patch = |vi: usize| {
         lp.bounds[vi].0 = 0.0;
@@ -938,6 +1086,7 @@ pub fn formulate_lp(model: &LpModel, cfg: &SolverConfig) -> FormulatedLp {
         .collect();
     let supply_unit_cost = compute_supply_unit_costs(model, &pair_costs);
     let kappa = cfg.terminal_inventory_value_ratio.clamp(0.0, 0.99);
+    let ss_cap = profit_ss_penalty_cap(model, cfg, &pair_costs, &supply_unit_cost);
     for (p, pair) in model.all_pairs.iter().enumerate() {
         let pc = pair_costs[p];
         let v = supply_unit_cost[p];
@@ -945,14 +1094,16 @@ pub fn formulate_lp(model: &LpModel, cfg: &SolverConfig) -> FormulatedLp {
         if v > 0.0 {
             ss_pen = ss_pen.max((cfg.ss_penalty_cost_ratio * v).min(0.5 * pc.shortage));
         }
+        ss_pen = ss_pen.min(ss_cap);
 
         for t in 0..t_len {
             c[var_idx(p, t, SLOT_I, t_len)] = pc.hc;
+            let shortage = shortage_cost_at(model, p, t, cfg, pc.shortage);
             if model.backorder_pairs.contains(&p) {
                 c[var_idx(p, t, SLOT_U, t_len)] = cfg.backlog_penalty_per_week
-                    + if t == t_len - 1 { pc.shortage } else { 0.0 };
+                    + if t == t_len - 1 { shortage } else { 0.0 };
             } else {
-                c[var_idx(p, t, SLOT_U, t_len)] = pc.shortage;
+                c[var_idx(p, t, SLOT_U, t_len)] = shortage;
             }
             c[var_idx(p, t, SLOT_E, t_len)] = pc.procure;
             c[var_idx(p, t, SLOT_SS, t_len)] = ss_pen;
@@ -964,8 +1115,14 @@ pub fn formulate_lp(model: &LpModel, cfg: &SolverConfig) -> FormulatedLp {
             }
         }
         if v > 0.0 {
-            // Terminal inventory valuation: ending stock is worth kappa * v.
-            c[var_idx(p, t_len - 1, SLOT_I, t_len)] = pc.hc - kappa * v;
+            // Terminal inventory valuation: ending stock is worth kappa * v, or the master value in
+            // profit maximization (capped below v so that stocking up can never pay for itself).
+            let key = (pair.location.clone(), pair.sku.clone());
+            let credit = match model.lookups.terminal_value_map.get(&key) {
+                Some(&tv) if cfg.profit_maximization => tv.min(0.99 * v),
+                _ => kappa * v,
+            };
+            c[var_idx(p, t_len - 1, SLOT_I, t_len)] = pc.hc - credit;
         }
     }
 

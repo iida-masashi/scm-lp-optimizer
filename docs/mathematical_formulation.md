@@ -59,7 +59,7 @@ $$SS^{\text{target}}_{p, t} = \sum_{j=1}^{\lfloor W_p^{\text{ss}} \rfloor} \tild
 
 ## 4. 目的関数 (Objective Function)
 
-総コスト最小化問題として以下の線形目的関数 $\min c^T x$ を最小化します：
+次の線形目的関数 $\min c^T x$ を最小化します。利益最大化も同じ形で、係数だけが変わります（4.1）：
 
 $$\min \sum_{p=0}^{N-1} \sum_{t=0}^{T-1} \left( c^P_{p, t} P_{p, t} + c^R_{p, t} R_{p, t} + c^E_{p, t} E_{p, t} + c^I_{p, t} I_{p, t} + c^U_{p, t} U_{p, t} + c^{SS}_{p, t} SS_{p, t} \right) + \sum_{e \in \mathcal{E}_{\text{tr}}} \sum_{t=0}^{T-1} c^{\text{tr}}_e TR_{e, t} + \lambda \sum_{p, t} \left( D^P_{p, t} + D^R_{p, t} \right)$$
 
@@ -71,10 +71,21 @@ $$\min \sum_{p=0}^{N-1} \sum_{t=0}^{T-1} \left( c^P_{p, t} P_{p, t} + c^R_{p, t}
 - **外部調達コスト $c^E_{p, t}$**: `item_locations.procurement_unit_cost` ➔ `item_locations.cost` ➔ `config.procurement_cost`（デフォルト `0.1`）の優先順。
 - **輸送補充コスト $c^R_{p, t}$ / $c^{\text{tr}}_e$**: ルートの `transport_cost_per_unit`、未指定時は `config.replenishment_cost`（デフォルト `2.0`）。
 - **品切れペナルティ $c^U_{p, t}$**:
-  - 通常モード（`profit_maximization = false`）: $\max(\text{price}_p, w_{\text{short}})$（ただし $w_{\text{short}}$ は `config.shortage_penalty`、デフォルト `1000.0`）。
-  - 利益最大化モード（`profit_maximization = true`）: 品目単価 `price` が設定されている場合、品切れの機会損失コストをちょうど `price` とすることで、「限界利益（売価 − 原価 − 輸送・保管費）が正の需要のみを優先充足する」利益最大化と同値な最適化を行います。
+  - コスト最小化（`profit_maximization = false`、既定）: $\max(\text{price}_p, w_{\text{short}})$（ただし $w_{\text{short}}$ は `config.shortage_penalty`、デフォルト `1000.0`）。
+  - 利益最大化モード（`profit_maximization = true`）: 週別の純単価 $\max(0,\ \text{price}_{p,t} - s_p)$。$\text{price}_{p,t}$ は `facts.unit_price`、なければ `item_locations.price`、$s_p$ は `variable_selling_cost`。単価がなければ $w_{\text{short}}$。安全在庫割れペナルティの上限には `item_locations.price` による品目単位の値を使います。
   - **バックオーダー品目 (`backorder_skus`)**: 繰り越し1週間あたり `config.backlog_penalty_per_week`（デフォルト `50.0`）が加算され、さらにホライズン最終週 $t = T-1$ の未解消バックオーダーには `shortage_cost` が課されます。
 - **安全在庫割れペナルティ $c^{SS}_{p, t}$**: `config.ss_violation_penalty`（デフォルト `100.0`）。
+
+---
+
+### 4.1 利益最大化モードの追加ルール
+
+- **変動原価**: `variable_cost` があれば、上記の原価 `cost` をすべてこの値に置き換えます。
+- **終端在庫**: `terminal_inventory_value` $\tau_p$ があれば、最終週の在庫係数は $c^I - \min(\tau_p,\ 0.99\,v_p)$（$v_p>0$ のとき）。
+- **引当優先度**: `allocation_priority` による欠品コストの割増は適用しません。
+- **安全在庫割れペナルティの上限**: $c^{SS}_p \leftarrow \min\bigl(c^{SS}_p,\ 0.5\,m_{\min}/T\bigr)$。$m_{\min}$ は単価のある需要の $\text{純単価}_{p,t}-v_p$ の正の最小値（該当がなければ上限なし）。
+- **能力クリップの優先順位**: 利益マージンは `price − variable_selling_cost − cost`。
+- コスト最小化モードでは、利益最大化専用の項目はすべて無視します。
 
 ---
 
@@ -146,7 +157,7 @@ Clarabel の主双対内点法により得られた双対変数（Dual Variables
 - **供給単位コスト $v_p$**: 供給側から順に、製造（付加価値コスト＋子部品の $v$ の BOM 係数和）／拠点間補充（$\sum \text{mult}\cdot(c_{\text{route}}+v_{\text{src}})$）／購買の最小値。
 - **終端在庫評価**: 最終週の在庫係数を $c^I - \kappa v_p$ とする（`terminal_inventory_value_ratio` = $\kappa$、既定 0.95、[0, 0.99] にクランプ）。
 - **安全在庫割れペナルティ**: $v_p>0$ のとき $\max(c^{SS},\ \min(k\,v_p,\ 0.5\,c^U))$（`ss_penalty_cost_ratio` = $k$、既定 1.0）。
-- **拠点の `allocation_priority`**: 欠品コストを $1+0.05\cdot\max(0,\ \text{max\_prio}-\text{prio}+1)$ 倍する。
+- **拠点の `allocation_priority`**（コスト最小化モードのみ）: 欠品コストを $1+0.05\cdot\max(0,\ \text{max\_prio}-\text{prio}+1)$ 倍する。
 - **輸送補充コスト**: 着地ごとの $\sum \text{mult}\cdot\text{route\_unit\_cost}$（正の単価、なければ `replenishment_cost`）。
 - **BOM 係数**: $\text{quantity}/(1-\text{scrap})/\text{yield}$（yield は親品目の歩留まり）。
 

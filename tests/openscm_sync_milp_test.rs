@@ -26,6 +26,7 @@ fn fact(loc: &str, sku: &str, week: &str, sales: f64) -> FactRow {
         safety_stock_weeks: None,
         production_fence_weeks: None,
         replenishment_fence_weeks: None,
+        unit_price: None,
         extra: HashMap::new(),
     }
 }

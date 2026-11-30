@@ -69,6 +69,10 @@ pub struct MasterLookups {
     pub min_rem_shelf_map: HashMap<LocSku, i64>,
     pub setup_cost_map: HashMap<LocSku, f64>,
     pub setup_time_map: HashMap<LocSku, f64>,
+    /// Profit-maximization masters (see `apply_profit_masters`).
+    pub selling_cost_map: HashMap<LocSku, f64>,
+    pub variable_cost_map: HashMap<LocSku, f64>,
+    pub terminal_value_map: HashMap<LocSku, f64>,
 }
 
 /// Parent process yield as a fraction in (0, 1]. None / <=0 / >1 read as 1.0.
@@ -259,6 +263,15 @@ pub fn build_master_lookups(
                 lookups.var_mfg_cost_map.insert(key.clone(), vmc);
             }
         }
+        if let Some(sc) = r.variable_selling_cost {
+            lookups.selling_cost_map.insert(key.clone(), sc);
+        }
+        if let Some(vc) = r.variable_cost {
+            lookups.variable_cost_map.insert(key.clone(), vc);
+        }
+        if let Some(tv) = r.terminal_inventory_value {
+            lookups.terminal_value_map.insert(key.clone(), tv);
+        }
         if let Some(proc_cost) = r.procurement_unit_cost {
             lookups.procurement_cost_map.insert(key, proc_cost);
         }
@@ -319,6 +332,20 @@ pub fn build_master_lookups(
     }
 
     lookups
+}
+
+/// Profit maximization only: `variable_cost` replaces the standard `cost` everywhere it is used
+/// (value added, holding, procurement fallback, alternate lines), and the clip priority becomes
+/// `price - variable_selling_cost - cost`.
+pub fn apply_profit_masters(lookups: &mut MasterLookups) {
+    for (k, vc) in &lookups.variable_cost_map {
+        lookups.cost_map.insert(k.clone(), *vc);
+    }
+    for (k, price) in &lookups.price_map {
+        let selling = lookups.selling_cost_map.get(k).copied().unwrap_or(0.0);
+        let cost = lookups.cost_map.get(k).copied().unwrap_or(0.0);
+        lookups.margin_map.insert(k.clone(), price - selling - cost);
+    }
 }
 
 /// `storage_uom_coeff`: inventory-to-storage-UOM multiplier for a SKU.

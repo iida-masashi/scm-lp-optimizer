@@ -64,6 +64,8 @@ def build_payload(csv_dir: Path) -> dict[str, Any]:
                 "safety_stock_weeks": parse_opt_float(r.get("safety_stock_weeks")),
                 "production_fence_weeks": parse_opt_int(r.get("production_fence_weeks")),
                 "replenishment_fence_weeks": parse_opt_int(r.get("replenishment_fence_weeks")),
+                "unit_price": parse_opt_float(r.get("unit_price")),
+                "is_fixed": bool(parse_opt_bool(r.get("is_fixed"))),
             }
         )
 
@@ -137,6 +139,9 @@ def build_payload(csv_dir: Path) -> dict[str, Any]:
                 "setup_cost": parse_opt_float(r.get("setup_cost")),
                 "setup_time_hours": parse_opt_float(r.get("setup_time_hours")),
                 "min_remaining_shelf_life_weeks": parse_opt_int(r.get("min_remaining_shelf_life_weeks")),
+                "variable_selling_cost": parse_opt_float(r.get("variable_selling_cost")),
+                "variable_cost": parse_opt_float(r.get("variable_cost")),
+                "terminal_inventory_value": parse_opt_float(r.get("terminal_inventory_value")),
             }
         )
 

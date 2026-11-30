@@ -15,6 +15,9 @@
 | `transport_routes` | `Vec<TransportRouteRow>` | 任意 | 拠点間輸送ルート・輸送リードタイム・輸送費・クォータマスタ |
 | `item_locations` | `Vec<ItemLocationRow>` | 任意 | 拠点×品目別のロットサイズ・リードタイム・単価・原価・安全在庫週数マスタ |
 | `locations` | `Vec<LocationRow>` | 任意 | 拠点別の保管費・保管能力マスタ |
+| `line_eligibility` | `Vec<LineEligibilityRow>` | 任意 | 代替ライン |
+| `uom_factors` | `Vec<UomFactorRow>` | 任意 | 保管単位の換算係数 |
+| `init_lots` | `Vec<InitLotRow>` | 任意 | 期首ロット（失効週） |
 | `init_inventory` | `Vec<InitInventoryRow>` | 任意 | 計画開始時点（$t=0$ 期首）の初期在庫データ |
 | `scheduled_receipts` | `Vec<ScheduledReceiptRow>` | 任意 | すでに発注済みで計画期間中に着荷する確定入荷予定データ |
 | `capacity_overrides` | `Vec<CapacityOverrideRow>` | 任意 | 特定週のライン能力オーバーライド（休日稼働・定期修繕など） |
@@ -36,9 +39,15 @@
 | `ss_violation_penalty` | `f64` | `100.0` | 安全在庫ターゲット未達1単位・1週間あたりのペナルティコスト |
 | `backlog_penalty_per_week` | `f64` | `50.0` | `backorder_skus` 対象品目のバックオーダー繰り越し1週間あたりの追加ペナルティ |
 | `plan_stability_lambda` | `f64` | `0.0` | 前回計画からの変動抑制ペナルティ係数 $\lambda$（`> 0` で有効化） |
-| `profit_maximization` | `bool` | `false` | `true` の場合、品切れペナルティを品目売価 `price` と一致させ利益最大化として求解 |
+| `profit_maximization` | `bool` | `false` | `false` はコスト最小化、`true` は利益最大化。CLI の `--objective` で上書き可能。必要項目の対比表は [README 5.3](../README.md#53-利益最大化とコスト最小化の必要項目-対比表) |
 | `terminal_lookback_weeks` | `usize?` | `4` | 計画期間末尾の安全在庫計算時に外挿する直近需要の平均参照週数 |
 | `formulation_mode` | `String` | `"scipy"` | `"scipy"`（輸送エッジ変数 `TR` を展開）または `"glop"`（補充変数 `R` に直接クォータ係数を適用） |
+| `ss_penalty_cost_ratio` | `f64` | `1.0` | 安全在庫割れペナルティを供給単位コストに比例して引き上げる係数。利益最大化では別に上限がかかる |
+| `terminal_inventory_value_ratio` | `f64` | `0.95` | 最終週の在庫を供給単位コストの何倍で評価するか（0〜0.99） |
+| `dynamic_sourcing` | `bool` | `false` | クォータ指定のない複数ルートの着地で、経路選択を LP に任せる |
+| `solver` | `String` | `"lp"` | `"lp"` / `"highs"` / `"milp"`（下記「MILP バックエンド」参照） |
+| `milp_time_limit_secs` | `f64` | `60.0` | MILP の時間制限（秒） |
+| `milp_relative_gap` | `f64` | `0.005` | MILP の相対ギャップ |
 
 ---
 
@@ -60,6 +69,8 @@
 | `safety_stock_weeks` | `f64?` | 任意 | `null` | `item_locations.safety_stock_weeks` が未設定の場合のフォールバック安全在庫週数 |
 | `production_fence_weeks` | `i64?` | 任意 | `0` | 生産計画を現行値に固定するフリーズフェンス週数（先頭からの週数） |
 | `replenishment_fence_weeks` | `i64?` | 任意 | `0` | 補充計画を現行値に固定するフリーズフェンス週数（先頭からの週数） |
+| `is_fixed` | `bool` | 任意 | `false` | 確定バケット（P/R を固定） |
+| `unit_price` | `f64?` | 任意 | `null` | 週別販売単価（利益最大化のみ。なければ `item_locations.price`） |
 
 > **補足**: `FactRow` には `#[serde(flatten)]` が設定されているため、上記以外のカスタム列（例: `version_id`, `beginning_inventory` 等）を入力 JSON に含めた場合も、欠落せずそのまま出力 `facts` に保持（ラウンドトリップ）されます。
 
@@ -88,6 +99,7 @@
 | `rate_per_hour` | `f64?` | 任意 | `null` | 1時間あたりの親品目製造スピード（設定時は時間ベース能力制約が適用されます） |
 | `yield_rate` | `f64?` | 任意 | `1.0` | 製造歩留まり率 $\eta$ $(0 < \eta \le 1.0]$ |
 | `scrap_rate` | `f64?` | 任意 | `0.0` | 子部品のスクラップ率 $s$ $[0.0 \le s < 1.0)$ |
+| `valid_from` / `valid_to` | `String?` | 任意 | 無期限 | 有効期間（下記「BOM 有効期間」参照） |
 
 ---
 
@@ -126,6 +138,13 @@
 | `price` | `f64?` | 任意 | `null` | 販売単価（品切れペナルティ下限、利益最大化モード、および能力クリップ優先順位に使用） |
 | `cost` | `f64?` | 任意 | `null` | 標準原価（製造コストおよび保管費率計算に使用） |
 | `procurement_unit_cost` | `f64?` | 任意 | `null` | 外部購買単価 |
+| `variable_manufacturing_cost` | `f64?` | 任意 | `0` | 生産コストに加算する変動製造費 |
+| `variable_selling_cost` | `f64?` | 任意 | `0` | 販売単価から差し引く1単位あたりの販売変動費（利益最大化のみ） |
+| `variable_cost` | `f64?` | 任意 | `cost` | 変動原価。`cost` の代わりに使う（利益最大化のみ） |
+| `terminal_inventory_value` | `f64?` | 任意 | $\kappa v$ | 最終週の在庫1単位の評価額。供給単位コストの99%が上限（利益最大化のみ） |
+| `setup_cost` | `f64?` | 任意 | `0` | 1回の生産ごとの固定費（MILP のみ） |
+| `setup_time_hours` | `f64?` | 任意 | `0` | 1回の生産ごとの段取り時間（MILP のみ） |
+| `min_remaining_shelf_life_weeks` | `i64?` | 任意 | `0` | 残り期限がこの週数以内のロットは失効扱い |
 
 ---
 
@@ -137,6 +156,8 @@
 | `holding_cost` | `f64?` | 任意 | `config.holding_cost` | 拠点固有の在庫保管コスト（1単位・1週あたり） |
 | `holding_cost_rate` | `f64?` | 任意 | `null` | 原価比例の在庫保管費率（`cost` に対する**年率**。週次係数は rate/52） |
 | `max_storage_capacity` | `f64?` | 任意 | 無制限 | 拠点全体の最大保管在庫数量（全SKU合計） |
+| `allocation_priority` | `i64?` | 任意 | `null` | 小さいほど優先。欠品コストを段階ごとに最大 +5%（コスト最小化のみ） |
+| `storage_capacity_uom` | `String?` | 任意 | 基本単位 | 保管能力の単位（`uom_factors` と組み合わせる） |
 
 ---
 
@@ -176,41 +197,63 @@
 
 | フィールド名 | 型 | 説明 |
 | :--- | :--- | :--- |
-| `status` | `String` | `"optimal"`（最適解到達） |
+| `status` | `String` | `"optimal"` |
 | `elapsed_ms` | `u64` | 計算所要時間（ミリ秒） |
-| `facts` | `Vec<FactRow>` | 最適化された `production_qty`, `replenishment_qty`, `order_release_qty`, `production_request`, `replenishment_request` が書き戻された全ファクト行 |
-| `edits` | `Vec<PlanEditRow>` | 入力時点の値から変化があったセルのみを抽出した差分リスト（DBへの差分UPDATE用） |
-| `bottlenecks` | `Vec<Bottleneck>` | 能力制約がバインド（上限到達）しているライン・拠点・倉庫のシャドウプライス一覧 |
+| `facts` | `Vec<FactRow>` | 最適化された `production_qty`, `replenishment_qty`, `order_release_qty`, `production_request`, `replenishment_request` を書き戻した全ファクト行 |
+| `edits` | `Vec<PlanEditRow>` | 入力から変化があったセルの差分（`location`, `sku`, `week_start` と上記5数量） |
+| `bottlenecks` | `Vec<Bottleneck>` | バインドしている能力制約（`description`, `marginal_value`） |
+| `line_utilizations` | `Vec<LineUtilizationRow>` | ライン×週の稼働率、使用数量・時間、`shadow_price`、品目内訳 |
+| `transport_flows` | `Vec<TransportFlowRow>` | 出荷週・到着週・数量・単価・金額 |
+| `sku_psi_details` | `Vec<SkuPsiDetailRow>` | 拠点×品目×週の期首・入荷・需要・出荷・期末在庫（`ending_inv`）、安全在庫、欠品 |
+| `root_causes` | `Vec<RootCauseDiagnostic>` | 欠品・安全在庫割れの原因と対策案 |
+| `warnings` | `Vec<ModelWarning>` | `code`, `location?`, `sku?`, `week?`, `message` |
+| `alt_line_usage` | `Vec<AltLineUsageRow>` | 代替ラインへの割当内訳（計画列には保存されない） |
+
+売上・費用・利益の金額は出力しません。
+
+| 警告 `code` | 内容 |
+| :--- | :--- |
+| `supplier_pair_missing_in_facts` | 供給元の計画行がなく、期首在庫と入荷予定だけを供給にした |
+| `firm_qty_not_feasible` | 確定数量を満たせないため緩和して解いた |
+| `firm_draw_exceeds_supply` | 確定した引当が供給を超える |
+| `alt_line_split_not_persisted` | 代替ラインの内訳は計画列に保存されない |
+| `lane_split_not_persisted` | 輸送ルートの内訳は計画列に保存されない |
+| `missing_cost_master` | 利益最大化で必要な項目がなく、既定値で代用した |
+| `mixed_cost_basis` | BOM の親子で `variable_cost` と `cost` が混在している |
+| `terminal_value_capped` | 期末在庫評価額を上限に丸めた |
 
 ---
 
-## openSCM 同期で追加された入出力（2026-11）
+## 追加の入力テーブルと互換性
 
-**リクエスト（追加）**
+### 代替ライン (`line_eligibility`)
 
-| 場所 | フィールド | 型 | 説明 |
-|---|---|---|---|
-| ルート | `line_eligibility[]` | `{location, sku, line_id, efficiency_rate?}` | 代替ライン。効率が高い順に優先。 |
-| ルート | `uom_factors[]` | `{sku, uom, factor}` | 1 保管単位 = `factor` 基本単位。 |
-| ルート | `init_lots[]` | `{location, sku, qty, expiry_week?}` | 期首ロット。`init_inventory` が無いペアは合計が期首在庫になる。 |
-| `facts[]` | `is_fixed` | `bool` | 確定バケット。P/R を固定。 |
-| `config` | `dynamic_sourcing` | `bool` | 複数ルートの着地で経路選択を LP に任せる。 |
-| `config` | `ss_penalty_cost_ratio` / `terminal_inventory_value_ratio` | `f64` | 既定 1.0 / 0.95。 |
-| `item_locations[]` | `variable_manufacturing_cost` | `f64?` | 生産コストに加算。 |
-| `item_locations[]` | `min_remaining_shelf_life_weeks` | `i64?` | 失効判定の前倒し週数。 |
-| `item_locations[]` | `setup_cost` / `setup_time_hours` | `f64?` | MILP 用（MILP は未移植）。 |
-| `locations[]` | `allocation_priority` | `i64?` | 小さいほど優先。欠品コストを最大 +5%/段階。 |
-| `locations[]` | `storage_capacity_uom` | `string?` | 保管能力の単位（`BASE` / 未指定は基本単位）。 |
+| フィールド名 | 型 | 必須 | 説明 |
+| :--- | :--- | :---: | :--- |
+| `location` / `sku` / `line_id` | `String` | **必須** | 品目が使える代替ライン |
+| `efficiency_rate` | `f64?` | 任意 | 効率（既定 1.0）。高い順に優先 |
 
-**レスポンス（追加）**: `warnings[]`（`code`, `location?`, `sku?`, `week?`, `message`）、`alt_line_usage[]`（`location`, `sku`, `alt_line`, `week_start`, `qty`）。
+### 単位換算 (`uom_factors`)
 
-**既存入力への影響**: `holding_cost_rate` は年率（週次係数は rate/52）。BOM 係数に親の歩留まりを反映（1 超は 1 とみなす）。拠点能力の行は、未割当の生産ペアがある拠点の全生産ペアを対象にする。計画行が無い供給元はゴーストペアとして扱う。
+| フィールド名 | 型 | 必須 | 説明 |
+| :--- | :--- | :---: | :--- |
+| `sku` / `uom` | `String` | **必須** | 品目と保管単位 |
+| `factor` | `f64` | **必須** | 1 保管単位 = `factor` 基本単位 |
 
+### 期首ロット (`init_lots`)
+
+| フィールド名 | 型 | 必須 | 説明 |
+| :--- | :--- | :---: | :--- |
+| `location` / `sku` | `String` | **必須** | 拠点と品目 |
+| `qty` | `f64` | **必須** | ロット数量。`init_inventory` がないペアは合計が期首在庫になる |
+| `expiry_week` | `String?` | 任意 | 失効する週 |
+
+**既存入力への影響**: `holding_cost_rate` は年率（週次係数は rate/52）。BOM 係数に親の歩留まりを反映（1 超は 1 とみなす）。拠点能力の行は、未割当の生産ペアがある拠点の全生産ペアを対象にする。計画行がない供給元はゴーストペアとして扱う。
 
 ## MILP バックエンド（`config.solver = "milp"`）
 
 - `solver`: `"lp"`（既定。Clarabel、双対値あり）、`"highs"`（HiGHS 単体法 LP。openSCM と同じ頂点解、双対値あり）、`"milp"`（HiGHS 分枝限定法）。
-- `milp_time_limit_secs`（既定 60）: HiGHS の時間制限。時間内の最良解を返す。
+- `milp_time_limit_secs`（既定 60）: HiGHS の時間制限。時間内の最良解を返す（`status` は `"optimal"` のまま）。解が1つも見つからなければエラー。
 - `milp_relative_gap`（既定 0.005）: 相対ギャップ。
 - ロット整数 `Z`（`production_lot_size` / `shipping_lot_size` / `purchase_lot_size`）、最小バッチ・セットアップの binary `Y`（`min_*_qty` / `setup_cost` / `setup_time_hours`）を追加する。確定セルには付けない。
 - MILP には双対値が無いため、`bottlenecks` はほぼ満杯の行を `marginal_value = 1.0` で返す。

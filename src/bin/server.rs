@@ -101,13 +101,17 @@ const EXAMPLES_JSON: &str = r#"{
         "min_production_qty": 10,
         "production_lot_size": 10,
         "cost": 3.0,
-        "price": 20.0
+        "variable_cost": 2.8,
+        "terminal_inventory_value": 2.5,
+        "price": 20.0,
+        "variable_selling_cost": 1.0
       },
       {
         "location": "DC-EAST",
         "sku": "FG-1",
         "safety_stock_weeks": 0.5,
-        "price": 20.0
+        "price": 20.0,
+        "variable_selling_cost": 1.0
       }
     ],
     "locations": [
@@ -219,13 +223,17 @@ const EXAMPLES_JSON: &str = r#"{
         "min_production_qty": 10,
         "production_lot_size": 10,
         "cost": 3.0,
-        "price": 20.0
+        "variable_cost": 2.8,
+        "terminal_inventory_value": 2.5,
+        "price": 20.0,
+        "variable_selling_cost": 1.0
       },
       {
         "location": "DC-EAST",
         "sku": "FG-1",
         "safety_stock_weeks": 0.5,
-        "price": 20.0
+        "price": 20.0,
+        "variable_selling_cost": 1.0
       }
     ],
     "locations": [
@@ -397,7 +405,10 @@ const EXAMPLES_JSON: &str = r#"{
         "min_production_qty": 10,
         "production_lot_size": 10,
         "cost": 3.0,
-        "price": 20.0
+        "variable_cost": 2.8,
+        "terminal_inventory_value": 2.5,
+        "price": 20.0,
+        "variable_selling_cost": 1.0
       },
       {
         "location": "PLANT-B",
@@ -406,19 +417,24 @@ const EXAMPLES_JSON: &str = r#"{
         "min_production_qty": 10,
         "production_lot_size": 10,
         "cost": 3.2,
-        "price": 20.0
+        "variable_cost": 3.0,
+        "terminal_inventory_value": 2.7,
+        "price": 20.0,
+        "variable_selling_cost": 1.0
       },
       {
         "location": "DC-EAST",
         "sku": "FG-1",
         "safety_stock_weeks": 0.5,
-        "price": 20.0
+        "price": 20.0,
+        "variable_selling_cost": 1.0
       },
       {
         "location": "DC-WEST",
         "sku": "FG-1",
         "safety_stock_weeks": 0.5,
-        "price": 20.0
+        "price": 20.0,
+        "variable_selling_cost": 1.0
       }
     ],
     "locations": [
