@@ -82,6 +82,7 @@ pub fn run_optimization(
     };
 
     let mut warnings = model.warnings.clone();
+    warnings.extend(lp_model::profit_warnings(&model, &req.config));
     if model.relax_firm {
         warnings.extend(firm_shortfall_warnings(&model, &solve_res.x));
     }

@@ -7,7 +7,8 @@ use scm_lp_optimizer::run_optimization;
 use scm_lp_optimizer::schema::OptimizeRequestPayload;
 
 fn print_usage(prog: &str) {
-    eprintln!("Usage: {} [--input <input.json>] [--output <output.json>]", prog);
+    eprintln!("Usage: {} [--input <input.json>] [--output <output.json>] [--objective cost|profit]", prog);
+    eprintln!("  --objective overrides config.profit_maximization (cost: minimize cost, profit: maximize profit).");
     eprintln!("  If --input is omitted or '-', reads JSON from stdin.");
     eprintln!("  If --output is omitted or '-', writes JSON to stdout.");
 }
@@ -16,6 +17,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     let mut input_path: Option<String> = None;
     let mut output_path: Option<String> = None;
+    let mut profit_override: Option<bool> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -37,6 +39,17 @@ fn main() {
                     print_usage(&args[0]);
                     process::exit(1);
                 }
+            }
+            "--objective" => {
+                profit_override = match args.get(i + 1).map(String::as_str) {
+                    Some("cost") => Some(false),
+                    Some("profit") => Some(true),
+                    _ => {
+                        print_usage(&args[0]);
+                        process::exit(1);
+                    }
+                };
+                i += 2;
             }
             "-h" | "--help" => {
                 print_usage(&args[0]);
@@ -71,13 +84,17 @@ fn main() {
         },
     };
 
-    let req: OptimizeRequestPayload = match serde_json::from_str(&raw_json) {
+    let mut req: OptimizeRequestPayload = match serde_json::from_str(&raw_json) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("Error parsing JSON input: {}", e);
             process::exit(1);
         }
     };
+
+    if let Some(profit) = profit_override {
+        req.config.profit_maximization = profit;
+    }
 
     let resp = match run_optimization(&req) {
         Ok(res) => res,

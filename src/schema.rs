@@ -133,6 +133,9 @@ pub struct FactRow {
     pub production_fence_weeks: Option<i64>,
     #[serde(default)]
     pub replenishment_fence_weeks: Option<i64>,
+    /// Selling price for this week (profit maximization only); falls back to `item_locations.price`.
+    #[serde(default)]
+    pub unit_price: Option<f64>,
     /// Preserve any additional caller fields so write-back can round-trip them if needed.
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -234,6 +237,16 @@ pub struct ItemLocationRow {
     /// Lots that expire within this many weeks are treated as already expired (FEFO).
     #[serde(default)]
     pub min_remaining_shelf_life_weeks: Option<i64>,
+    /// Per-unit selling cost (commission, rebate, outbound freight) deducted from the selling price
+    /// (profit maximization only).
+    #[serde(default)]
+    pub variable_selling_cost: Option<f64>,
+    /// Variable unit cost; replaces the standard `cost` in profit maximization.
+    #[serde(default)]
+    pub variable_cost: Option<f64>,
+    /// Per-unit value of ending inventory in the last week (profit maximization only).
+    #[serde(default)]
+    pub terminal_inventory_value: Option<f64>,
 }
 
 /// Location master (`master_locations`).

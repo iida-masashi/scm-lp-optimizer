@@ -36,6 +36,7 @@ fn make_facts(
                 safety_stock_weeks: None,
                 production_fence_weeks: None,
                 replenishment_fence_weeks: None,
+                unit_price: None,
                 extra: HashMap::new(),
             });
         }

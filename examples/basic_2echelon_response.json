@@ -16,7 +16,8 @@
       "order_release_qty": 160,
       "safety_stock_weeks": null,
       "production_fence_weeks": null,
-      "replenishment_fence_weeks": null
+      "replenishment_fence_weeks": null,
+      "unit_price": null
     },
     {
       "is_fixed": false,
@@ -32,7 +33,8 @@
       "order_release_qty": 280,
       "safety_stock_weeks": null,
       "production_fence_weeks": null,
-      "replenishment_fence_weeks": null
+      "replenishment_fence_weeks": null,
+      "unit_price": null
     },
     {
       "is_fixed": false,
@@ -48,7 +50,8 @@
       "order_release_qty": 220,
       "safety_stock_weeks": null,
       "production_fence_weeks": null,
-      "replenishment_fence_weeks": null
+      "replenishment_fence_weeks": null,
+      "unit_price": null
     },
     {
       "is_fixed": false,
@@ -64,7 +67,8 @@
       "order_release_qty": 20,
       "safety_stock_weeks": null,
       "production_fence_weeks": null,
-      "replenishment_fence_weeks": null
+      "replenishment_fence_weeks": null,
+      "unit_price": null
     },
     {
       "is_fixed": false,
@@ -80,7 +84,8 @@
       "order_release_qty": 0,
       "safety_stock_weeks": null,
       "production_fence_weeks": null,
-      "replenishment_fence_weeks": null
+      "replenishment_fence_weeks": null,
+      "unit_price": null
     },
     {
       "is_fixed": false,
@@ -96,7 +101,8 @@
       "order_release_qty": 0,
       "safety_stock_weeks": null,
       "production_fence_weeks": null,
-      "replenishment_fence_weeks": null
+      "replenishment_fence_weeks": null,
+      "unit_price": null
     },
     {
       "is_fixed": false,
@@ -112,7 +118,8 @@
       "order_release_qty": 0,
       "safety_stock_weeks": null,
       "production_fence_weeks": null,
-      "replenishment_fence_weeks": null
+      "replenishment_fence_weeks": null,
+      "unit_price": null
     },
     {
       "is_fixed": false,
@@ -128,7 +135,8 @@
       "order_release_qty": 0,
       "safety_stock_weeks": null,
       "production_fence_weeks": null,
-      "replenishment_fence_weeks": null
+      "replenishment_fence_weeks": null,
+      "unit_price": null
     },
     {
       "is_fixed": false,
@@ -144,7 +152,8 @@
       "order_release_qty": 0,
       "safety_stock_weeks": null,
       "production_fence_weeks": null,
-      "replenishment_fence_weeks": null
+      "replenishment_fence_weeks": null,
+      "unit_price": null
     },
     {
       "is_fixed": false,
@@ -160,7 +169,8 @@
       "order_release_qty": 0,
       "safety_stock_weeks": null,
       "production_fence_weeks": null,
-      "replenishment_fence_weeks": null
+      "replenishment_fence_weeks": null,
+      "unit_price": null
     },
     {
       "is_fixed": false,
@@ -176,7 +186,8 @@
       "order_release_qty": 0,
       "safety_stock_weeks": null,
       "production_fence_weeks": null,
-      "replenishment_fence_weeks": null
+      "replenishment_fence_weeks": null,
+      "unit_price": null
     },
     {
       "is_fixed": false,
@@ -192,7 +203,8 @@
       "order_release_qty": 0,
       "safety_stock_weeks": null,
       "production_fence_weeks": null,
-      "replenishment_fence_weeks": null
+      "replenishment_fence_weeks": null,
+      "unit_price": null
     }
   ],
   "edits": [
@@ -307,5 +319,430 @@
       "order_release_qty": 0
     }
   ],
-  "bottlenecks": []
+  "bottlenecks": [],
+  "line_utilizations": [
+    {
+      "location": "PLANT-A",
+      "line_id": "LINE-FG",
+      "week_start": "2026-01-05",
+      "capacity_mode": "hours",
+      "used_quantity": 130,
+      "max_capacity_quantity": 180.0,
+      "used_hours": 65.0,
+      "available_hours": 90.0,
+      "utilization_pct": 72.22,
+      "is_bottleneck": false,
+      "shadow_price": 0.0,
+      "sku_breakdown": [
+        {
+          "sku": "FG-1",
+          "production_qty": 130,
+          "used_hours": 65.0,
+          "share_pct": 72.22
+        }
+      ]
+    },
+    {
+      "location": "PLANT-A",
+      "line_id": "LINE-FG",
+      "week_start": "2026-01-12",
+      "capacity_mode": "hours",
+      "used_quantity": 140,
+      "max_capacity_quantity": 180.0,
+      "used_hours": 70.0,
+      "available_hours": 90.0,
+      "utilization_pct": 77.78,
+      "is_bottleneck": false,
+      "shadow_price": 0.0,
+      "sku_breakdown": [
+        {
+          "sku": "FG-1",
+          "production_qty": 140,
+          "used_hours": 70.0,
+          "share_pct": 77.78
+        }
+      ]
+    },
+    {
+      "location": "PLANT-A",
+      "line_id": "LINE-FG",
+      "week_start": "2026-01-19",
+      "capacity_mode": "hours",
+      "used_quantity": 110,
+      "max_capacity_quantity": 180.0,
+      "used_hours": 55.0,
+      "available_hours": 90.0,
+      "utilization_pct": 61.11,
+      "is_bottleneck": false,
+      "shadow_price": 0.0,
+      "sku_breakdown": [
+        {
+          "sku": "FG-1",
+          "production_qty": 110,
+          "used_hours": 55.0,
+          "share_pct": 61.11
+        }
+      ]
+    },
+    {
+      "location": "PLANT-A",
+      "line_id": "LINE-FG",
+      "week_start": "2026-01-26",
+      "capacity_mode": "hours",
+      "used_quantity": 10,
+      "max_capacity_quantity": 180.0,
+      "used_hours": 5.0,
+      "available_hours": 90.0,
+      "utilization_pct": 5.56,
+      "is_bottleneck": false,
+      "shadow_price": 0.0,
+      "sku_breakdown": [
+        {
+          "sku": "FG-1",
+          "production_qty": 10,
+          "used_hours": 5.0,
+          "share_pct": 5.56
+        }
+      ]
+    }
+  ],
+  "transport_flows": [
+    {
+      "from_location": "PLANT-A",
+      "to_location": "DC-EAST",
+      "sku": "FG-1",
+      "ship_week": "2026-01-05 (期首/先行出荷)",
+      "arrival_week": "2026-01-05",
+      "transport_lt": 1,
+      "qty": 0,
+      "unit_cost": 0.5,
+      "total_cost": 0.0
+    },
+    {
+      "from_location": "PLANT-A",
+      "to_location": "DC-EAST",
+      "sku": "FG-1",
+      "ship_week": "2026-01-05",
+      "arrival_week": "2026-01-12",
+      "transport_lt": 1,
+      "qty": 130,
+      "unit_cost": 0.5,
+      "total_cost": 65.0
+    },
+    {
+      "from_location": "PLANT-A",
+      "to_location": "DC-EAST",
+      "sku": "FG-1",
+      "ship_week": "2026-01-12",
+      "arrival_week": "2026-01-19",
+      "transport_lt": 1,
+      "qty": 140,
+      "unit_cost": 0.5,
+      "total_cost": 70.0
+    },
+    {
+      "from_location": "PLANT-A",
+      "to_location": "DC-EAST",
+      "sku": "FG-1",
+      "ship_week": "2026-01-19",
+      "arrival_week": "2026-01-26",
+      "transport_lt": 1,
+      "qty": 110,
+      "unit_cost": 0.5,
+      "total_cost": 55.0
+    }
+  ],
+  "sku_psi_details": [
+    {
+      "location": "DC-EAST",
+      "sku": "FG-1",
+      "week_start": "2026-01-05",
+      "opening_inv": 50.0,
+      "production_qty": 0,
+      "production_request": 0,
+      "transport_in_qty": 0,
+      "procurement_in_qty": 0,
+      "order_release_qty": 0,
+      "scheduled_receipt_qty": 0.0,
+      "sales_demand_qty": 0.0,
+      "bom_demand_qty": 0.0,
+      "transport_out_qty": 0.0,
+      "ending_inv": 50.0,
+      "safety_stock_target": 50.0,
+      "safety_stock_deficit": 0.0,
+      "shortage_qty": 0.0,
+      "lp_shortage_qty": 0.0,
+      "can_produce": false,
+      "can_replenish": true,
+      "can_procure": false,
+      "line_id": null
+    },
+    {
+      "location": "DC-EAST",
+      "sku": "FG-1",
+      "week_start": "2026-01-12",
+      "opening_inv": 50.0,
+      "production_qty": 0,
+      "production_request": 0,
+      "transport_in_qty": 130,
+      "procurement_in_qty": 0,
+      "order_release_qty": 0,
+      "scheduled_receipt_qty": 0.0,
+      "sales_demand_qty": 100.0,
+      "bom_demand_qty": 0.0,
+      "transport_out_qty": 0.0,
+      "ending_inv": 80.0,
+      "safety_stock_target": 75.0,
+      "safety_stock_deficit": 0.0,
+      "shortage_qty": 0.0,
+      "lp_shortage_qty": 0.0,
+      "can_produce": false,
+      "can_replenish": true,
+      "can_procure": false,
+      "line_id": null
+    },
+    {
+      "location": "DC-EAST",
+      "sku": "FG-1",
+      "week_start": "2026-01-19",
+      "opening_inv": 80.0,
+      "production_qty": 0,
+      "production_request": 0,
+      "transport_in_qty": 140,
+      "procurement_in_qty": 0,
+      "order_release_qty": 0,
+      "scheduled_receipt_qty": 0.0,
+      "sales_demand_qty": 150.0,
+      "bom_demand_qty": 0.0,
+      "transport_out_qty": 0.0,
+      "ending_inv": 70.0,
+      "safety_stock_target": 60.0,
+      "safety_stock_deficit": 0.0,
+      "shortage_qty": 0.0,
+      "lp_shortage_qty": 0.0,
+      "can_produce": false,
+      "can_replenish": true,
+      "can_procure": false,
+      "line_id": null
+    },
+    {
+      "location": "DC-EAST",
+      "sku": "FG-1",
+      "week_start": "2026-01-26",
+      "opening_inv": 70.0,
+      "production_qty": 0,
+      "production_request": 0,
+      "transport_in_qty": 110,
+      "procurement_in_qty": 0,
+      "order_release_qty": 0,
+      "scheduled_receipt_qty": 0.0,
+      "sales_demand_qty": 120.0,
+      "bom_demand_qty": 0.0,
+      "transport_out_qty": 0.0,
+      "ending_inv": 60.0,
+      "safety_stock_target": 46.25,
+      "safety_stock_deficit": 0.0,
+      "shortage_qty": 0.0,
+      "lp_shortage_qty": 0.0,
+      "can_produce": false,
+      "can_replenish": true,
+      "can_procure": false,
+      "line_id": null
+    },
+    {
+      "location": "PLANT-A",
+      "sku": "FG-1",
+      "week_start": "2026-01-05",
+      "opening_inv": 0.0,
+      "production_qty": 130,
+      "production_request": 130,
+      "transport_in_qty": 0,
+      "procurement_in_qty": 0,
+      "order_release_qty": 0,
+      "scheduled_receipt_qty": 0.0,
+      "sales_demand_qty": 0.0,
+      "bom_demand_qty": 0.0,
+      "transport_out_qty": 130.0,
+      "ending_inv": 0.0,
+      "safety_stock_target": 0.0,
+      "safety_stock_deficit": 0.0,
+      "shortage_qty": 0.0,
+      "lp_shortage_qty": 0.0,
+      "can_produce": true,
+      "can_replenish": false,
+      "can_procure": false,
+      "line_id": "LINE-FG"
+    },
+    {
+      "location": "PLANT-A",
+      "sku": "FG-1",
+      "week_start": "2026-01-12",
+      "opening_inv": 0.0,
+      "production_qty": 140,
+      "production_request": 140,
+      "transport_in_qty": 0,
+      "procurement_in_qty": 0,
+      "order_release_qty": 0,
+      "scheduled_receipt_qty": 0.0,
+      "sales_demand_qty": 0.0,
+      "bom_demand_qty": 0.0,
+      "transport_out_qty": 140.0,
+      "ending_inv": 0.0,
+      "safety_stock_target": 0.0,
+      "safety_stock_deficit": 0.0,
+      "shortage_qty": 0.0,
+      "lp_shortage_qty": 0.0,
+      "can_produce": true,
+      "can_replenish": false,
+      "can_procure": false,
+      "line_id": "LINE-FG"
+    },
+    {
+      "location": "PLANT-A",
+      "sku": "FG-1",
+      "week_start": "2026-01-19",
+      "opening_inv": 0.0,
+      "production_qty": 110,
+      "production_request": 110,
+      "transport_in_qty": 0,
+      "procurement_in_qty": 0,
+      "order_release_qty": 0,
+      "scheduled_receipt_qty": 0.0,
+      "sales_demand_qty": 0.0,
+      "bom_demand_qty": 0.0,
+      "transport_out_qty": 110.0,
+      "ending_inv": 0.0,
+      "safety_stock_target": 0.0,
+      "safety_stock_deficit": 0.0,
+      "shortage_qty": 0.0,
+      "lp_shortage_qty": 0.0,
+      "can_produce": true,
+      "can_replenish": false,
+      "can_procure": false,
+      "line_id": "LINE-FG"
+    },
+    {
+      "location": "PLANT-A",
+      "sku": "FG-1",
+      "week_start": "2026-01-26",
+      "opening_inv": 0.0,
+      "production_qty": 10,
+      "production_request": 10,
+      "transport_in_qty": 0,
+      "procurement_in_qty": 0,
+      "order_release_qty": 0,
+      "scheduled_receipt_qty": 0.0,
+      "sales_demand_qty": 0.0,
+      "bom_demand_qty": 0.0,
+      "transport_out_qty": 0.0,
+      "ending_inv": 10.0,
+      "safety_stock_target": 0.0,
+      "safety_stock_deficit": 0.0,
+      "shortage_qty": 0.0,
+      "lp_shortage_qty": 0.0,
+      "can_produce": true,
+      "can_replenish": false,
+      "can_procure": false,
+      "line_id": "LINE-FG"
+    },
+    {
+      "location": "PLANT-A",
+      "sku": "RAW-1",
+      "week_start": "2026-01-05",
+      "opening_inv": 0.0,
+      "production_qty": 0,
+      "production_request": 0,
+      "transport_in_qty": 0,
+      "procurement_in_qty": 160,
+      "order_release_qty": 160,
+      "scheduled_receipt_qty": 100.0,
+      "sales_demand_qty": 0.0,
+      "bom_demand_qty": 260.0,
+      "transport_out_qty": 0.0,
+      "ending_inv": 0.0,
+      "safety_stock_target": 0.0,
+      "safety_stock_deficit": 0.0,
+      "shortage_qty": 0.0,
+      "lp_shortage_qty": 0.0,
+      "can_produce": false,
+      "can_replenish": false,
+      "can_procure": true,
+      "line_id": null
+    },
+    {
+      "location": "PLANT-A",
+      "sku": "RAW-1",
+      "week_start": "2026-01-12",
+      "opening_inv": 0.0,
+      "production_qty": 0,
+      "production_request": 0,
+      "transport_in_qty": 0,
+      "procurement_in_qty": 280,
+      "order_release_qty": 280,
+      "scheduled_receipt_qty": 0.0,
+      "sales_demand_qty": 0.0,
+      "bom_demand_qty": 280.0,
+      "transport_out_qty": 0.0,
+      "ending_inv": 0.0,
+      "safety_stock_target": 0.0,
+      "safety_stock_deficit": 0.0,
+      "shortage_qty": 0.0,
+      "lp_shortage_qty": 0.0,
+      "can_produce": false,
+      "can_replenish": false,
+      "can_procure": true,
+      "line_id": null
+    },
+    {
+      "location": "PLANT-A",
+      "sku": "RAW-1",
+      "week_start": "2026-01-19",
+      "opening_inv": 0.0,
+      "production_qty": 0,
+      "production_request": 0,
+      "transport_in_qty": 0,
+      "procurement_in_qty": 220,
+      "order_release_qty": 220,
+      "scheduled_receipt_qty": 0.0,
+      "sales_demand_qty": 0.0,
+      "bom_demand_qty": 220.0,
+      "transport_out_qty": 0.0,
+      "ending_inv": 0.0,
+      "safety_stock_target": 0.0,
+      "safety_stock_deficit": 0.0,
+      "shortage_qty": 0.0,
+      "lp_shortage_qty": 0.0,
+      "can_produce": false,
+      "can_replenish": false,
+      "can_procure": true,
+      "line_id": null
+    },
+    {
+      "location": "PLANT-A",
+      "sku": "RAW-1",
+      "week_start": "2026-01-26",
+      "opening_inv": 0.0,
+      "production_qty": 0,
+      "production_request": 0,
+      "transport_in_qty": 0,
+      "procurement_in_qty": 20,
+      "order_release_qty": 20,
+      "scheduled_receipt_qty": 0.0,
+      "sales_demand_qty": 0.0,
+      "bom_demand_qty": 20.0,
+      "transport_out_qty": 0.0,
+      "ending_inv": 0.0,
+      "safety_stock_target": 0.0,
+      "safety_stock_deficit": 0.0,
+      "shortage_qty": 0.0,
+      "lp_shortage_qty": 0.0,
+      "can_produce": false,
+      "can_replenish": false,
+      "can_procure": true,
+      "line_id": null
+    }
+  ],
+  "root_causes": [],
+  "warnings": [],
+  "alt_line_usage": []
 }
