@@ -7,13 +7,17 @@
 //! and solved with HiGHS (`highs` crate, branch & cut). Duals do not exist for a MILP,
 //! so bottlenecks are reported as binding rows with marginal value 1.0 (same as openSCM).
 
-use std::collections::{HashMap, HashSet};
+#[cfg(feature = "highs")]
+use std::collections::HashMap;
+use std::collections::HashSet;
 
 use crate::graph::supplier_to_consumer_order;
 use crate::lp_model::{
     var_idx, FormulatedLp, LpModel, SparseRow, SLOT_E, SLOT_P, SLOT_R,
 };
-use crate::schema::{Bottleneck, OptimizerError};
+#[cfg(feature = "highs")]
+use crate::schema::Bottleneck;
+use crate::schema::OptimizerError;
 use crate::solver_clarabel::ClarabelSolveResult;
 
 /// LP plus the indices of its integer / binary columns.
@@ -251,6 +255,7 @@ pub fn formulate_milp(model: &LpModel, mut lp: FormulatedLp) -> MilpFormulation 
     MilpFormulation { lp, integer_cols, continuous: false }
 }
 
+#[cfg(feature = "highs")]
 fn merge_terms(terms: &[(usize, f64)]) -> Vec<(usize, f64)> {
     let mut m: HashMap<usize, f64> = HashMap::new();
     for &(j, v) in terms {

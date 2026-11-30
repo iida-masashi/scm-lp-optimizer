@@ -66,12 +66,251 @@ pub fn round_lp_solution(
     (prod_raw, replen_out, release_out)
 }
 
+fn clip_with_lot_and_moq(cur: i64, cap_plus_alt: i64, moq: i64, lot: i64) -> i64 {
+    let allowed = (cap_plus_alt / lot) * lot;
+    let mut clipped = if allowed <= 0 { 0 } else { cur.min(allowed) };
+    if clipped > 0 && clipped < moq {
+        clipped = 0;
+    }
+    clipped
+}
+
+fn line_cap_at(model: &LpModel, loc: &str, line: &str, t: usize) -> f64 {
+    model
+        .calendar
+        .line_cap_t
+        .get(&(loc.to_string(), line.to_string(), t))
+        .copied()
+        .or_else(|| {
+            model
+                .lookups
+                .line_capacity
+                .get(&(loc.to_string(), line.to_string()))
+                .copied()
+        })
+        .unwrap_or(0.0)
+}
+
+fn lot_info_of(model: &LpModel, p: usize) -> (i64, i64) {
+    let k = (model.all_pairs[p].location.clone(), model.all_pairs[p].sku.clone());
+    let (moq, lot_raw) = *model.lookups.production_lot_map.get(&k).unwrap_or(&(0, 1));
+    (moq, lot_raw.max(1))
+}
+
+fn elig_of<'a>(model: &'a LpModel, p: usize) -> Option<&'a Vec<(String, f64)>> {
+    let k = (model.all_pairs[p].location.clone(), model.all_pairs[p].sku.clone());
+    model.lookups.line_eligibility_map.get(&k)
+}
+
+fn sort_pairs_by_margin(
+    model: &LpModel,
+    prod_raw: &HashMap<PairWeekKey, i64>,
+    pairs: &[usize],
+    t: usize,
+) -> Vec<usize> {
+    let margin = |p: usize| -> f64 {
+        let k = (model.all_pairs[p].location.clone(), model.all_pairs[p].sku.clone());
+        *model.lookups.margin_map.get(&k).unwrap_or(&0.0)
+    };
+    let mut ordered: Vec<usize> = pairs.to_vec();
+    ordered.sort_by(|&pa, &pb| {
+        let qa = *prod_raw.get(&(pa, t)).unwrap_or(&0);
+        let qb = *prod_raw.get(&(pb, t)).unwrap_or(&0);
+        margin(pb)
+            .partial_cmp(&margin(pa))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| qb.cmp(&qa))
+            .then_with(|| pa.cmp(&pb))
+    });
+    ordered
+}
+
+fn alt_eff_cap(
+    model: &LpModel,
+    used: &HashMap<(String, String, usize), f64>,
+    p: usize,
+    primary: &str,
+    t: usize,
+) -> f64 {
+    let loc = &model.all_pairs[p].location;
+    let mut extra = 0.0;
+    for (al, eff) in elig_of(model, p).into_iter().flatten() {
+        if al == primary {
+            continue;
+        }
+        let u = used.get(&(loc.clone(), al.clone(), t)).copied().unwrap_or(0.0);
+        extra += (line_cap_at(model, loc, al, t) - u).max(0.0) * eff;
+    }
+    extra
+}
+
+fn consume_alt_cap(
+    model: &LpModel,
+    used: &mut HashMap<(String, String, usize), f64>,
+    p: usize,
+    primary: &str,
+    t: usize,
+    spill: f64,
+) {
+    let loc = &model.all_pairs[p].location;
+    let mut rem = spill;
+    for (al, eff) in elig_of(model, p).into_iter().flatten() {
+        if al == primary || rem <= 0.0 {
+            continue;
+        }
+        let u = used.get(&(loc.clone(), al.clone(), t)).copied().unwrap_or(0.0);
+        let rem_al = (line_cap_at(model, loc, al, t) - u).max(0.0);
+        let take = rem.min(rem_al * eff);
+        if take > 0.0 {
+            *used.entry((loc.clone(), al.clone(), t)).or_insert(0.0) += take / eff;
+            rem -= take;
+        }
+    }
+}
+
+fn clip_group_qty(
+    model: &LpModel,
+    prod_raw: &mut HashMap<PairWeekKey, i64>,
+    used: &mut HashMap<(String, String, usize), f64>,
+    loc: &str,
+    line: &str,
+    pairs: &[usize],
+    cap_for_t: &dyn Fn(usize) -> i64,
+) {
+    let t_len = model.t_len;
+    let has_alt = pairs.iter().any(|&p| elig_of(model, p).is_some());
+    for t in 0..t_len {
+        let cap_w = cap_for_t(t);
+        let ukey = (loc.to_string(), line.to_string(), t);
+        let total: i64 = pairs.iter().map(|&p| *prod_raw.get(&(p, t)).unwrap_or(&0)).sum();
+        let used_now = used.get(&ukey).copied().unwrap_or(0.0);
+        if (total as f64) + used_now <= cap_w as f64 {
+            *used.entry(ukey).or_insert(0.0) += total as f64;
+            continue;
+        }
+        let ordered_all = sort_pairs_by_margin(model, prod_raw, pairs, t);
+        let fixed_qty: i64 = pairs
+            .iter()
+            .filter(|&&p| model.protected_p.contains(&(p, t)))
+            .map(|&p| *prod_raw.get(&(p, t)).unwrap_or(&0))
+            .sum();
+        *used.entry(ukey.clone()).or_insert(0.0) += fixed_qty as f64;
+        let mut remaining = (cap_w as f64 - used.get(&ukey).copied().unwrap_or(0.0)).max(0.0) as i64;
+        for p in ordered_all
+            .into_iter()
+            .filter(|&p| !model.protected_p.contains(&(p, t)))
+        {
+            let cur = *prod_raw.get(&(p, t)).unwrap_or(&0);
+            if cur == 0 {
+                continue;
+            }
+            let (moq, lot) = lot_info_of(model, p);
+            let alt_extra = if has_alt {
+                alt_eff_cap(model, used, p, line, t) as i64
+            } else {
+                0
+            };
+            let clipped = clip_with_lot_and_moq(cur, remaining + alt_extra, moq, lot);
+            prod_raw.insert((p, t), clipped);
+            let prim_used = clipped.min(remaining);
+            remaining -= prim_used;
+            *used.entry(ukey.clone()).or_insert(0.0) += prim_used as f64;
+            if clipped > prim_used && has_alt {
+                consume_alt_cap(model, used, p, line, t, (clipped - prim_used) as f64);
+            }
+        }
+    }
+}
+
+fn clip_time_based_line(
+    model: &LpModel,
+    prod_raw: &mut HashMap<PairWeekKey, i64>,
+    used_line_qty: &mut HashMap<(String, String, usize), f64>,
+    loc: &str,
+    line: &str,
+    pairs: &[usize],
+    hours: f64,
+) {
+    let t_len = model.t_len;
+    let mut per_unit: HashMap<usize, f64> = HashMap::new();
+    for &p in pairs {
+        let k = (model.all_pairs[p].location.clone(), model.all_pairs[p].sku.clone());
+        let info = &model.lookups.sku_production_rate[&k];
+        per_unit.insert(p, 1.0 / (info.rate_per_hour * info.yield_rate));
+    }
+    let has_alt = pairs.iter().any(|&p| elig_of(model, p).is_some());
+    for t in 0..t_len {
+        let avail = *model
+            .calendar
+            .hours_t
+            .get(&(loc.to_string(), line.to_string(), t))
+            .unwrap_or(&hours);
+        let ukey = (loc.to_string(), line.to_string(), t);
+        let total_hours: f64 = pairs
+            .iter()
+            .map(|&p| (*prod_raw.get(&(p, t)).unwrap_or(&0) as f64) * per_unit[&p])
+            .sum();
+        if total_hours <= avail + 1e-9 {
+            let q: i64 = pairs.iter().map(|&p| *prod_raw.get(&(p, t)).unwrap_or(&0)).sum();
+            *used_line_qty.entry(ukey).or_insert(0.0) += q as f64;
+            continue;
+        }
+        let ordered_all = sort_pairs_by_margin(model, prod_raw, pairs, t);
+        let fixed_qty: i64 = pairs
+            .iter()
+            .filter(|&&p| model.protected_p.contains(&(p, t)))
+            .map(|&p| *prod_raw.get(&(p, t)).unwrap_or(&0))
+            .sum();
+        let fixed_hours: f64 = pairs
+            .iter()
+            .filter(|&&p| model.protected_p.contains(&(p, t)))
+            .map(|&p| (*prod_raw.get(&(p, t)).unwrap_or(&0) as f64) * per_unit[&p])
+            .sum();
+        *used_line_qty.entry(ukey.clone()).or_insert(0.0) += fixed_qty as f64;
+        let mut remaining = avail - fixed_hours;
+        for p in ordered_all
+            .into_iter()
+            .filter(|&p| !model.protected_p.contains(&(p, t)))
+        {
+            let cur = *prod_raw.get(&(p, t)).unwrap_or(&0);
+            if cur == 0 {
+                continue;
+            }
+            let (moq, lot) = lot_info_of(model, p);
+            let fits = if remaining > 0.0 {
+                ((remaining / per_unit[&p]) + 1e-9).floor() as i64
+            } else {
+                0
+            };
+            let alt_extra = if has_alt {
+                alt_eff_cap(model, used_line_qty, p, line, t) as i64
+            } else {
+                0
+            };
+            let clipped = clip_with_lot_and_moq(cur, fits + alt_extra, moq, lot);
+            prod_raw.insert((p, t), clipped);
+            let prim_good = clipped.min(fits);
+            remaining -= (prim_good as f64) * per_unit[&p];
+            *used_line_qty.entry(ukey.clone()).or_insert(0.0) += prim_good as f64;
+            if clipped > prim_good && has_alt {
+                consume_alt_cap(
+                    model,
+                    used_line_qty,
+                    p,
+                    line,
+                    t,
+                    (clipped - prim_good) as f64,
+                );
+            }
+        }
+    }
+}
+
 /// Clip rounded production DOWN to respect per-line / per-location capacity (`solver_base._clip_by_capacity`).
 ///
 /// Mirrors openSCM: firmed (protected) cells keep their quantity and consume capacity first,
 /// and alternate-line spillover (`line_eligibility`) may absorb the rest of a SKU's production.
 pub fn clip_by_capacity(prod_raw: &mut HashMap<PairWeekKey, i64>, model: &LpModel) {
-    let t_len = model.t_len;
     let mut line_pairs: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
     let mut loc_producible: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut loc_has_unassigned: BTreeSet<String> = BTreeSet::new();
@@ -92,135 +331,8 @@ pub fn clip_by_capacity(prod_raw: &mut HashMap<PairWeekKey, i64>, model: &LpMode
         }
     }
 
-    let margin = |p: usize| -> f64 {
-        let k = (model.all_pairs[p].location.clone(), model.all_pairs[p].sku.clone());
-        *model.lookups.margin_map.get(&k).unwrap_or(&0.0)
-    };
-    let lot_info = |p: usize| -> (i64, i64) {
-        let k = (model.all_pairs[p].location.clone(), model.all_pairs[p].sku.clone());
-        let (moq, lot_raw) = *model.lookups.production_lot_map.get(&k).unwrap_or(&(0, 1));
-        (moq, lot_raw.max(1))
-    };
-    let elig = |p: usize| -> Option<&Vec<(String, f64)>> {
-        let k = (model.all_pairs[p].location.clone(), model.all_pairs[p].sku.clone());
-        model.lookups.line_eligibility_map.get(&k)
-    };
-    let sort_pairs = |prod_raw: &HashMap<PairWeekKey, i64>, pairs: &[usize], t: usize| -> Vec<usize> {
-        let mut ordered: Vec<usize> = pairs.to_vec();
-        ordered.sort_by(|&pa, &pb| {
-            let qa = *prod_raw.get(&(pa, t)).unwrap_or(&0);
-            let qb = *prod_raw.get(&(pb, t)).unwrap_or(&0);
-            margin(pb)
-                .partial_cmp(&margin(pa))
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| qb.cmp(&qa))
-                .then_with(|| pa.cmp(&pb))
-        });
-        ordered
-    };
-
     // Primary capacity already consumed on each (loc, line, t), so spillover can see what is left.
     let mut used_line_qty: HashMap<(String, String, usize), f64> = HashMap::new();
-    let line_cap_at = |loc: &str, line: &str, t: usize| -> f64 {
-        model
-            .calendar
-            .line_cap_t
-            .get(&(loc.to_string(), line.to_string(), t))
-            .copied()
-            .or_else(|| {
-                model
-                    .lookups
-                    .line_capacity
-                    .get(&(loc.to_string(), line.to_string()))
-                    .copied()
-            })
-            .unwrap_or(0.0)
-    };
-    let alt_eff_cap = |used: &HashMap<(String, String, usize), f64>,
-                       p: usize,
-                       primary: &str,
-                       t: usize|
-     -> f64 {
-        let loc = &model.all_pairs[p].location;
-        let mut extra = 0.0;
-        for (al, eff) in elig(p).into_iter().flatten() {
-            if al == primary {
-                continue;
-            }
-            let u = used.get(&(loc.clone(), al.clone(), t)).copied().unwrap_or(0.0);
-            extra += (line_cap_at(loc, al, t) - u).max(0.0) * eff;
-        }
-        extra
-    };
-    let consume_alt = |used: &mut HashMap<(String, String, usize), f64>,
-                       p: usize,
-                       primary: &str,
-                       t: usize,
-                       spill: f64| {
-        let loc = &model.all_pairs[p].location;
-        let mut rem = spill;
-        for (al, eff) in elig(p).into_iter().flatten() {
-            if al == primary || rem <= 0.0 {
-                continue;
-            }
-            let u = used.get(&(loc.clone(), al.clone(), t)).copied().unwrap_or(0.0);
-            let rem_al = (line_cap_at(loc, al, t) - u).max(0.0);
-            let take = rem.min(rem_al * eff);
-            if take > 0.0 {
-                *used.entry((loc.clone(), al.clone(), t)).or_insert(0.0) += take / eff;
-                rem -= take;
-            }
-        }
-    };
-    let is_prot = |p: usize, t: usize| model.protected_p.contains(&(p, t));
-
-    // Quantity-capped group (a line without full rate data, or a location).
-    let clip_group_qty = |prod_raw: &mut HashMap<PairWeekKey, i64>,
-                          used: &mut HashMap<(String, String, usize), f64>,
-                          loc: &str,
-                          line: &str,
-                          pairs: &[usize],
-                          cap_for_t: &dyn Fn(usize) -> i64| {
-        let has_alt = pairs.iter().any(|&p| elig(p).is_some());
-        for t in 0..t_len {
-            let cap_w = cap_for_t(t);
-            let ukey = (loc.to_string(), line.to_string(), t);
-            let total: i64 = pairs.iter().map(|&p| *prod_raw.get(&(p, t)).unwrap_or(&0)).sum();
-            let used_now = used.get(&ukey).copied().unwrap_or(0.0);
-            if (total as f64) + used_now <= cap_w as f64 {
-                *used.entry(ukey).or_insert(0.0) += total as f64;
-                continue;
-            }
-            let ordered_all = sort_pairs(prod_raw, pairs, t);
-            let fixed_qty: i64 = pairs
-                .iter()
-                .filter(|&&p| is_prot(p, t))
-                .map(|&p| *prod_raw.get(&(p, t)).unwrap_or(&0))
-                .sum();
-            *used.entry(ukey.clone()).or_insert(0.0) += fixed_qty as f64;
-            let mut remaining = (cap_w as f64 - used.get(&ukey).copied().unwrap_or(0.0)).max(0.0) as i64;
-            for p in ordered_all.into_iter().filter(|&p| !is_prot(p, t)) {
-                let cur = *prod_raw.get(&(p, t)).unwrap_or(&0);
-                if cur == 0 {
-                    continue;
-                }
-                let (moq, lot) = lot_info(p);
-                let alt_extra = if has_alt { alt_eff_cap(used, p, line, t) as i64 } else { 0 };
-                let allowed = ((remaining + alt_extra) / lot) * lot;
-                let mut clipped = if allowed <= 0 { 0 } else { cur.min(allowed) };
-                if clipped > 0 && clipped < moq {
-                    clipped = 0;
-                }
-                prod_raw.insert((p, t), clipped);
-                let prim_used = clipped.min(remaining);
-                remaining -= prim_used;
-                *used.entry(ukey.clone()).or_insert(0.0) += prim_used as f64;
-                if clipped > prim_used && has_alt {
-                    consume_alt(used, p, line, t, (clipped - prim_used) as f64);
-                }
-            }
-        }
-    };
 
     for ((loc, line), pairs) in &line_pairs {
         let lk = (loc.clone(), line.clone());
@@ -232,70 +344,10 @@ pub fn clip_by_capacity(prod_raw: &mut HashMap<PairWeekKey, i64>, model: &LpMode
             });
 
         if all_have_rate {
-            let mut per_unit: HashMap<usize, f64> = HashMap::new();
-            for &p in pairs {
-                let k = (model.all_pairs[p].location.clone(), model.all_pairs[p].sku.clone());
-                let info = &model.lookups.sku_production_rate[&k];
-                per_unit.insert(p, 1.0 / (info.rate_per_hour * info.yield_rate));
-            }
-            let has_alt = pairs.iter().any(|&p| elig(p).is_some());
-            for t in 0..t_len {
-                let avail = *model.calendar.hours_t.get(&(loc.clone(), line.clone(), t)).unwrap_or(&hours);
-                let ukey = (loc.clone(), line.clone(), t);
-                let total_hours: f64 = pairs
-                    .iter()
-                    .map(|&p| (*prod_raw.get(&(p, t)).unwrap_or(&0) as f64) * per_unit[&p])
-                    .sum();
-                if total_hours <= avail + 1e-9 {
-                    let q: i64 = pairs.iter().map(|&p| *prod_raw.get(&(p, t)).unwrap_or(&0)).sum();
-                    *used_line_qty.entry(ukey).or_insert(0.0) += q as f64;
-                    continue;
-                }
-                let ordered_all = sort_pairs(prod_raw, pairs, t);
-                let fixed_qty: i64 = pairs
-                    .iter()
-                    .filter(|&&p| is_prot(p, t))
-                    .map(|&p| *prod_raw.get(&(p, t)).unwrap_or(&0))
-                    .sum();
-                let fixed_hours: f64 = pairs
-                    .iter()
-                    .filter(|&&p| is_prot(p, t))
-                    .map(|&p| (*prod_raw.get(&(p, t)).unwrap_or(&0) as f64) * per_unit[&p])
-                    .sum();
-                *used_line_qty.entry(ukey.clone()).or_insert(0.0) += fixed_qty as f64;
-                let mut remaining = avail - fixed_hours;
-                for p in ordered_all.into_iter().filter(|&p| !is_prot(p, t)) {
-                    let cur = *prod_raw.get(&(p, t)).unwrap_or(&0);
-                    if cur == 0 {
-                        continue;
-                    }
-                    let (moq, lot) = lot_info(p);
-                    let fits = if remaining > 0.0 {
-                        ((remaining / per_unit[&p]) + 1e-9).floor() as i64
-                    } else {
-                        0
-                    };
-                    let alt_extra = if has_alt { alt_eff_cap(&used_line_qty, p, line, t) as i64 } else { 0 };
-                    let allowed = ((fits + alt_extra) / lot) * lot;
-                    let mut clipped = if allowed <= 0 { 0 } else { cur.min(allowed) };
-                    if clipped > 0 && clipped < moq {
-                        clipped = 0;
-                    }
-                    prod_raw.insert((p, t), clipped);
-                    let prim_good = clipped.min(fits);
-                    remaining -= (prim_good as f64) * per_unit[&p];
-                    *used_line_qty.entry(ukey.clone()).or_insert(0.0) += prim_good as f64;
-                    if clipped > prim_good && has_alt {
-                        consume_alt(&mut used_line_qty, p, line, t, (clipped - prim_good) as f64);
-                    }
-                }
-            }
-            continue;
-        }
-
-        if let Some(&cap) = model.lookups.line_capacity.get(&lk) {
+            clip_time_based_line(model, prod_raw, &mut used_line_qty, loc, line, pairs, hours);
+        } else if let Some(&cap) = model.lookups.line_capacity.get(&lk) {
             let static_cap = cap as i64;
-            clip_group_qty(prod_raw, &mut used_line_qty, loc, line, pairs, &|t| {
+            clip_group_qty(model, prod_raw, &mut used_line_qty, loc, line, pairs, &|t| {
                 model
                     .calendar
                     .line_cap_t
@@ -311,7 +363,7 @@ pub fn clip_by_capacity(prod_raw: &mut HashMap<PairWeekKey, i64>, model: &LpMode
         let pairs = &loc_producible[loc];
         if let Some(&cap) = model.lookups.location_capacity.get(loc) {
             let static_cap = cap as i64;
-            clip_group_qty(prod_raw, &mut used_line_qty, loc, "", pairs, &|t| {
+            clip_group_qty(model, prod_raw, &mut used_line_qty, loc, "", pairs, &|t| {
                 model
                     .calendar
                     .loc_cap_t
@@ -649,16 +701,12 @@ pub struct PostprocessOutput {
     pub warnings: Vec<ModelWarning>,
 }
 
-/// Full post-processing pipeline returning intermediate clipped maps for analytics.
-pub fn extract_postprocess_output(
-    x: &[f64],
+fn restore_firmed_cells(
     model: &LpModel,
-    req: &OptimizeRequestPayload,
-) -> PostprocessOutput {
-    let t_len = model.t_len;
-    let (mut prod_raw, mut replen_out, mut release_out) = round_lp_solution(x, model);
-
-    // Restore firmed cells to their committed quantities (and firm purchase releases).
+    prod_raw: &mut HashMap<PairWeekKey, i64>,
+    replen_out: &mut HashMap<PairWeekKey, i64>,
+    release_out: &mut HashMap<PairWeekKey, i64>,
+) {
     let row_of = |p: usize, t: usize| {
         model.facts_lookup.get(&(
             model.all_pairs[p].location.clone(),
@@ -684,10 +732,10 @@ pub fn extract_postprocess_output(
             release_out.insert((p, te as usize), a.round() as i64);
         }
     }
+}
 
-    clip_by_capacity(&mut prod_raw, model);
-
-    // PMU-9b shipping clip
+fn build_initial_ship_out(x: &[f64], model: &LpModel) -> HashMap<PairWeekKey, i64> {
+    let t_len = model.t_len;
     let mut ship_out: HashMap<PairWeekKey, i64> = HashMap::with_capacity(model.n * t_len);
     const ZERO_TOL: f64 = 1e-7;
     for (p, pair) in model.all_pairs.iter().enumerate() {
@@ -701,16 +749,29 @@ pub fn extract_postprocess_output(
     }
     // Firmed receipts: shipping part = committed quantity minus the firm purchase arrival.
     for &(p, t) in model.protected_r.iter().chain(model.firm_purchase.keys()) {
-        let q = row_of(p, t).map(|r| r.replenishment_qty).unwrap_or(0) as f64;
+        let q = model
+            .facts_lookup
+            .get(&(
+                model.all_pairs[p].location.clone(),
+                model.all_pairs[p].sku.clone(),
+                model.weeks[t].clone(),
+            ))
+            .map(|r| r.replenishment_qty)
+            .unwrap_or(0) as f64;
         let a = model.firm_purchase.get(&(p, t)).copied().unwrap_or(0.0);
         ship_out.insert((p, t), (q - a).max(0.0).round() as i64);
     }
-    let mut pp_warnings: Vec<ModelWarning> = Vec::new();
+    ship_out
+}
 
-    clip_transport_to_supply(&mut prod_raw, &mut replen_out, &mut ship_out, x, model, &mut pp_warnings);
-    clip_excess_inventory(&mut prod_raw, &replen_out, &ship_out, model, 1.2);
-
-    // Build lookup maps for write-back
+fn write_back_facts_and_edits(
+    model: &LpModel,
+    req: &OptimizeRequestPayload,
+    prod_raw: &HashMap<PairWeekKey, i64>,
+    replen_out: &HashMap<PairWeekKey, i64>,
+    release_out: &HashMap<PairWeekKey, i64>,
+) -> (Vec<FactRow>, Vec<PlanEditRow>) {
+    let t_len = model.t_len;
     let mut opt_map: HashMap<(String, String, String), (i64, i64, i64)> =
         HashMap::with_capacity(model.n * t_len);
     for (p, pair) in model.all_pairs.iter().enumerate() {
@@ -788,6 +849,34 @@ pub fn extract_postprocess_output(
             updated_facts.push(new_row);
         }
     }
+
+    (updated_facts, edits)
+}
+
+/// Full post-processing pipeline returning intermediate clipped maps for analytics.
+pub fn extract_postprocess_output(
+    x: &[f64],
+    model: &LpModel,
+    req: &OptimizeRequestPayload,
+) -> PostprocessOutput {
+    let (mut prod_raw, mut replen_out, mut release_out) = round_lp_solution(x, model);
+    restore_firmed_cells(model, &mut prod_raw, &mut replen_out, &mut release_out);
+    clip_by_capacity(&mut prod_raw, model);
+
+    let mut ship_out = build_initial_ship_out(x, model);
+    let mut pp_warnings: Vec<ModelWarning> = Vec::new();
+    clip_transport_to_supply(
+        &mut prod_raw,
+        &mut replen_out,
+        &mut ship_out,
+        x,
+        model,
+        &mut pp_warnings,
+    );
+    clip_excess_inventory(&mut prod_raw, &replen_out, &ship_out, model, 1.2);
+
+    let (updated_facts, edits) =
+        write_back_facts_and_edits(model, req, &prod_raw, &replen_out, &release_out);
 
     PostprocessOutput {
         updated_facts,
