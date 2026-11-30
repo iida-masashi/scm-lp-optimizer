@@ -96,7 +96,7 @@ flowchart LR
 
     A["<div style='color:#ffffff;'><b>入力データ (JSON / CSV)</b><br/>・マスタ (拠点/品目/BOM/輸送/設備)<br/>・初期在庫 / 確定入荷予定<br/>・週次販売需要 (facts)</div>"]:::io
     B["<div style='color:#ffffff;'><b>1. 前処理・グラフ構築 (graph.rs)</b><br/>・週次カレンダー検証 (7日等間隔)<br/>・BOM/輸送網のトポロジカルソート<br/>・下流需要のリードタイム考慮伝播<br/>・動的安全性在庫ターゲット算出</div>"]:::step
-    C["<div style='color:#ffffff;'><b>2. LPモデル構築 (lp_model.rs)</b><br/>・決定変数 (P, R, TR, I, U, E, SS, D)<br/>・目的関数 (コスト最小化 / 利益最大化)<br/>・等式制約 (在庫収支・輸送合計)<br/>・不等式制約 (設備/保管/調達能力)</div>"]:::step
+    C["<div style='color:#ffffff;'><b>2. LPモデル構築 (lp_model/)</b><br/>・決定変数 (P, R, TR, I, U, E, SS, D)<br/>・目的関数 (コスト最小化 / 利益最大化)<br/>・等式制約 (在庫収支・輸送合計)<br/>・不等式制約 (設備/保管/調達能力)</div>"]:::step
     D["<div style='color:#ffffff;'><b>3. ソルバー (solver_clarabel.rs / milp.rs)</b><br/>・CSC疎行列への直接コンパイル<br/>・Clarabel 主双対内点法による求解<br/>・主解 (最適フロー) の抽出<br/>・双対解 (Shadow Price) の抽出</div>"]:::solver
     E["<div style='color:#ffffff;'><b>4. ポスト処理 (postprocess.rs)</b><br/>・Step 1: MOQ / ロットサイズ丸め<br/>・Step 2: 利益順のライン能力クリップ<br/>・Step 3: 上流供給連動クリップ (PMU-9b)<br/>・Step 4: 過剰在庫クリップ (L-10)</div>"]:::step
     F["<div style='color:#ffffff;'><b>出力データ (JSON)</b><br/>・更新後計画 (facts)<br/>・初期計画からの変更差分 (edits)<br/>・ボトルネック潜在価格 (bottlenecks)</div>"]:::io
@@ -508,7 +508,11 @@ scm-lp-optimizer/
 │   ├── schema.rs                      # 入出力 JSON データモデル (Serde 構造体・デフォルト値)
 │   ├── lookups.rs                     # マスタ辞書構築・ロット丸め・能力カレンダー展開
 │   ├── graph.rs                       # トポロジカル順序・需要伝播・安全在庫目標・入荷バケット化
-│   ├── lp_model.rs                    # LP変数・目的関数・等式/不等式制約の構築
+│   ├── lp_model/                      # LPモデル構築・目的関数・等式/不等式制約の定式化
+│   │   ├── mod.rs                     # 共通型・定数・ユーティリティ・再エクスポート
+│   │   ├── cost.rs                    # 付加価値コスト・ペアコスト・利益警告・供給単位コスト計算
+│   │   ├── builder.rs                 # バックエンド非依存 LP モデル構築 (build_lp_model)
+│   │   └── formulator.rs              # 疎行列 LP 定式化・確定セル緩和 (formulate_lp / apply_relax_firm)
 │   ├── solver_clarabel.rs             # Clarabel CSC疎行列変換・求解・双対変数抽出
 │   ├── milp.rs                        # HiGHS バックエンド（MILP のロット Z / セットアップ Y、単体法 LP）
 │   ├── postprocess.rs                 # ロット丸め後の能力/供給/過剰在庫クリッピング・結果書き戻し
