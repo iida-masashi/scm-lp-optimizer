@@ -835,10 +835,25 @@
       }
     }
 
+    // Unmet demand over the horizon. Lost sales count once per week; for backorder SKUs the weekly
+    // shortage is the open backlog (cumulative), so only the backlog still open at the end counts.
+    function totalUnmetDemand(psi) {
+      const groups = {};
+      psi.forEach(r => {
+        const k = `${r.location}::${r.sku}`;
+        (groups[k] = groups[k] || []).push(r);
+      });
+      return Object.values(groups).reduce((s, rows) => {
+        const isBackorder = rows.some(r => (r.backlog_qty || 0) > 0);
+        if (isBackorder) return s + (rows[rows.length - 1].backlog_qty || 0);
+        return s + rows.reduce((a, r) => a + (r.shortage_qty || 0), 0);
+      }, 0);
+    }
+
     function renderAllScreens() {
       if (!currentResponse) return;
       const psi = currentResponse.sku_psi_details || [];
-      const totalShortage = psi.reduce((s, r) => s + (r.shortage_qty || 0), 0);
+      const totalShortage = totalUnmetDemand(psi);
       const uniqueSkus = new Set(psi.map(r => `${r.location}::${r.sku}`)).size;
       const diagCount = (currentResponse.root_causes || []).length;
 
@@ -869,7 +884,7 @@
       const bottlenecks = currentResponse.bottlenecks || [];
 
       const totalDemand = psi.reduce((s, r) => s + r.sales_demand_qty, 0);
-      const totalShortage = psi.reduce((s, r) => s + r.shortage_qty, 0);
+      const totalShortage = totalUnmetDemand(psi);
       const totalSsDef = psi.reduce((s, r) => s + r.safety_stock_deficit, 0);
       const fillRate = totalDemand > 0 ? Math.max(0, ((totalDemand - totalShortage) / totalDemand) * 100) : 100.0;
 
@@ -1247,6 +1262,8 @@
       Object.entries(groups).forEach(([key, rows]) => {
         const hasShortage = rows.some(r => r.shortage_qty > 0);
         const hasSsDef = rows.some(r => r.safety_stock_deficit > 0);
+        const hasExpiry = rows.some(r => (r.expired_qty || 0) > 0);
+        const hasBacklog = rows.some(r => (r.backlog_qty || 0) > 0);
         if (statusFilter === 'shortage' && !hasShortage) return;
         if (statusFilter === 'ss_deficit' && !hasSsDef) return;
 
@@ -1265,7 +1282,7 @@
           10,
           ...rows.map(r => Math.max(
             r.opening_inv + r.production_qty + r.transport_in_qty + r.procurement_in_qty + r.scheduled_receipt_qty,
-            r.sales_demand_qty + r.bom_demand_qty + r.transport_out_qty + r.shortage_qty,
+            r.sales_demand_qty + r.bom_demand_qty + r.transport_out_qty + (r.expired_qty || 0) + r.shortage_qty,
             r.ending_inv,
             r.safety_stock_target
           ))
@@ -1367,6 +1384,11 @@
                   ${rows.map(r => fmtCell(r.scheduled_receipt_qty, 'val-pos-supply')).join('')}
                   <td>${sumOf(r => r.scheduled_receipt_qty).toLocaleString()}</td>
                 </tr>
+                ${hasExpiry ? `<tr>
+                  <td class="left">└ 期限切れ (Expired Lots)</td>
+                  ${rows.map(r => fmtCell(r.expired_qty || 0, 'val-neg-demand')).join('')}
+                  <td class="val-neg-demand">${sumOf(r => r.expired_qty || 0).toLocaleString()}</td>
+                </tr>` : ''}
                 <tr>
                   <td class="left">6. 顧客販売需要 (Sales Demand)</td>
                   ${rows.map(r => fmtCell(r.sales_demand_qty, 'val-neg-demand')).join('')}
@@ -1392,11 +1414,15 @@
                   ${rows.map(r => `<td>${r.safety_stock_target.toLocaleString()}${r.safety_stock_deficit > 0 ? ` <span class="badge badge-amber">-${r.safety_stock_deficit}</span>` : ''}</td>`).join('')}
                   <td>-</td>
                 </tr>
-                <tr class="psi-row-shortage">
+                ${hasBacklog ? `<tr class="psi-row-shortage">
+                  <td class="left"><b>11. 受注残 (Backlog, 週末時点)</b></td>
+                  ${rows.map(r => fmtCell(r.backlog_qty || 0, 'val-danger')).join('')}
+                  <td class="val-danger">${(rows[rows.length - 1].backlog_qty || 0).toLocaleString()} (期末)</td>
+                </tr>` : `<tr class="psi-row-shortage">
                   <td class="left"><b>11. 欠品量 (Shortage / Unfulfilled Demand)</b></td>
                   ${rows.map(r => fmtCell(r.shortage_qty, 'val-danger')).join('')}
                   <td class="val-danger">${sumOf(r => r.shortage_qty).toLocaleString()}</td>
-                </tr>
+                </tr>`}
               </tbody>
             </table>
           </div>
