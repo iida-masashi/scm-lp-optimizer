@@ -312,13 +312,17 @@ pub fn compute_sku_psi_details(
         let key = model.key(p);
         let line_id = model.lookups.sku_to_line.get(&key).cloned();
         let mut opening_inv = *model.lookups.init_inv_map.get(&key).unwrap_or(&0.0);
+        let is_backorder = model.backorder_pairs.contains(&p);
+        let mut backlog_in = 0.0;
 
         for (t, w) in model.weeks.iter().enumerate() {
             let prod_qty = *prod_raw.get(&(p, t)).unwrap_or(&0);
             let order_release = *release_out.get(&(p, t)).unwrap_or(&0);
+            // Purchases arriving this week: orders released `procurement_lt` earlier, or firmed
+            // purchases ordered before the horizon (part of the committed replenishment_qty).
             let procurement_in = match model.order_week(p, t) {
                 Some(t_order) if pair.can_procure => *release_out.get(&(p, t_order)).unwrap_or(&0),
-                _ => 0,
+                _ => model.firm_purchase_rhs.get(&(p, t)).map_or(0, |a| a.round() as i64),
             };
             let total_replen = *replen_out.get(&(p, t)).unwrap_or(&0);
             let transport_in = (total_replen - procurement_in).max(0);
@@ -329,6 +333,7 @@ pub fn compute_sku_psi_details(
                 .map(|r| r[p][t])
                 .unwrap_or(0.0);
 
+            let expired = model.projected_expiries.as_ref().map_or(0.0, |e| e[p][t]);
             let sales_qty = model.fact(p, t).map(|f| f.sales_qty).unwrap_or(0.0);
             let bom_demand = bom_out_qty(model, prod_raw, p, t);
             let transport_out = transport_out_qty(model, lanes, ship_out, p, t);
@@ -338,9 +343,11 @@ pub fn compute_sku_psi_details(
                 _ => prod_qty,
             };
 
+            // Same balance as the LP row: expiries leave stock, and a backorder SKU must also serve
+            // the backlog carried in; what stays unmet is carried on (backorder) or lost.
             let total_supply =
-                opening_inv + (prod_qty as f64) + (total_replen as f64) + sr_qty;
-            let total_demand = sales_qty + bom_demand + transport_out;
+                opening_inv + (prod_qty as f64) + (total_replen as f64) + sr_qty - expired;
+            let total_demand = sales_qty + bom_demand + transport_out + backlog_in;
             let net_balance = total_supply - total_demand;
 
             let (ending_inv, shortage_qty) = if net_balance >= 0.0 {
@@ -348,6 +355,7 @@ pub fn compute_sku_psi_details(
             } else {
                 (0.0, round2(-net_balance))
             };
+            let backlog_out = if is_backorder { shortage_qty } else { 0.0 };
 
             let lp_shortage = {
                 let u_val = x[var_idx(p, t, SLOT_U, t_len)];
@@ -377,6 +385,7 @@ pub fn compute_sku_psi_details(
                 procurement_in_qty: procurement_in,
                 order_release_qty: order_release,
                 scheduled_receipt_qty: round2(sr_qty),
+                expired_qty: round2(expired),
                 sales_demand_qty: round2(sales_qty),
                 bom_demand_qty: round2(bom_demand),
                 transport_out_qty: round2(transport_out),
@@ -385,6 +394,7 @@ pub fn compute_sku_psi_details(
                 safety_stock_deficit: ss_deficit,
                 shortage_qty: effective_shortage,
                 lp_shortage_qty: lp_shortage,
+                backlog_qty: backlog_out,
                 can_produce: pair.can_produce,
                 can_replenish: pair.can_replenish,
                 can_procure: pair.can_procure,
@@ -392,6 +402,7 @@ pub fn compute_sku_psi_details(
             });
 
             opening_inv = ending_inv;
+            backlog_in = backlog_out;
         }
     }
 

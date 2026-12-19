@@ -475,6 +475,9 @@ pub struct SkuPsiDetailRow {
     pub procurement_in_qty: i64,
     pub order_release_qty: i64,
     pub scheduled_receipt_qty: f64,
+    /// Initial-lot quantity projected to expire this week (FEFO; leaves inventory).
+    #[serde(default)]
+    pub expired_qty: f64,
     pub sales_demand_qty: f64,
     pub bom_demand_qty: f64,
     pub transport_out_qty: f64,
@@ -483,6 +486,9 @@ pub struct SkuPsiDetailRow {
     pub safety_stock_deficit: f64,
     pub shortage_qty: f64,
     pub lp_shortage_qty: f64,
+    /// Backorder SKUs: open backlog at week end (unmet demand carried into later weeks); else 0.
+    #[serde(default)]
+    pub backlog_qty: f64,
     pub can_produce: bool,
     pub can_replenish: bool,
     pub can_procure: bool,

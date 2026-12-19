@@ -205,7 +205,7 @@
 | `bottlenecks` | `Vec<Bottleneck>` | バインドしている能力制約（`description`, `marginal_value`） |
 | `line_utilizations` | `Vec<LineUtilizationRow>` | ライン×週の稼働率、使用数量・時間、`shadow_price`、品目内訳 |
 | `transport_flows` | `Vec<TransportFlowRow>` | 出荷週・到着週・数量・単価・金額。着地の入荷量を、計画で使った経路に配分する（動的調達は LP の経路別輸送量、それ以外はクォータ比率。単一調達で選ばれなかった経路は 0） |
-| `sku_psi_details` | `Vec<SkuPsiDetailRow>` | 拠点×品目×週の期首・入荷・需要・出荷・期末在庫（`ending_inv`）、安全在庫、欠品 |
+| `sku_psi_details` | `Vec<SkuPsiDetailRow>` | 拠点×品目×週の期首・入荷・需要・出荷・期末在庫（`ending_inv`）、安全在庫、欠品。LP の在庫収支と同じ式で計算する：初期ロットの期限切れ見込みは `expired_qty` として在庫から引き、計画開始前に発注した確定購買の入荷は `procurement_in_qty` に入れる。`backorder_skus` の品目は未充足を `backlog_qty`（週末時点の受注残）として翌週へ繰り越し、`shortage_qty` も受注残と同じ値になる |
 | `root_causes` | `Vec<RootCauseDiagnostic>` | 欠品・安全在庫割れの原因と対策案 |
 | `warnings` | `Vec<ModelWarning>` | `code`, `location?`, `sku?`, `week?`, `message` |
 | `alt_line_usage` | `Vec<AltLineUsageRow>` | 代替ラインへの割当内訳（計画列には保存されない） |
