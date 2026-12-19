@@ -4,17 +4,20 @@
 
 mod capacity_clip;
 mod excess_clip;
+mod lanes;
 mod rounding;
 mod transport_clip;
 
 use std::collections::HashMap;
 
-use crate::lp_model::LpModel;
+use crate::lp_model::{FormulatedLp, LpModel};
 use crate::schema::{FactRow, ModelWarning, OptimizeRequestPayload, PlanEditRow};
 
 pub use capacity_clip::clip_by_capacity;
 pub use excess_clip::clip_excess_inventory;
 pub(crate) use excess_clip::{bom_out_qty, transport_out_qty};
+pub use lanes::Lanes;
+pub(crate) use lanes::split_by_weight;
 pub use rounding::round_lp_solution;
 pub use transport_clip::clip_transport_to_supply;
 
@@ -31,12 +34,18 @@ pub struct PostprocessOutput {
     pub replen_out: HashMap<PairWeekKey, i64>,
     pub release_out: HashMap<PairWeekKey, i64>,
     pub ship_out: HashMap<PairWeekKey, i64>,
+    /// Per-lane shipments of dynamic-sourcing destinations.
+    pub lanes: Lanes,
     pub warnings: Vec<ModelWarning>,
 }
 
 /// Full post-processing pipeline returning intermediate clipped maps for analytics.
+///
+/// `lp` (the formulation `x` solves) gives access to the per-route `TR` flows of dynamic
+/// sourcing; without it every destination is treated as single-source / quota.
 pub fn extract_postprocess_output(
     x: &[f64],
+    lp: Option<&FormulatedLp>,
     model: &LpModel,
     req: &OptimizeRequestPayload,
 ) -> PostprocessOutput {
@@ -45,9 +54,10 @@ pub fn extract_postprocess_output(
     clip_by_capacity(&mut prod_raw, model);
 
     let mut ship_out = rounding::build_initial_ship_out(x, model);
+    let mut lanes = Lanes::build(x, lp, model, req.config.legacy_openscm_parity, &ship_out);
     let mut warnings: Vec<ModelWarning> = Vec::new();
-    clip_transport_to_supply(&mut prod_raw, &mut replen_out, &mut ship_out, x, model, &mut warnings);
-    clip_excess_inventory(&mut prod_raw, &replen_out, &ship_out, model, DEFAULT_EXCESS_BUFFER_RATIO);
+    clip_transport_to_supply(&mut prod_raw, &mut replen_out, &mut ship_out, &mut lanes, x, model, &mut warnings);
+    clip_excess_inventory(&mut prod_raw, &replen_out, &ship_out, &lanes, model, DEFAULT_EXCESS_BUFFER_RATIO);
 
     let (updated_facts, edits) =
         write_back_facts_and_edits(model, req, &prod_raw, &replen_out, &release_out);
@@ -59,6 +69,7 @@ pub fn extract_postprocess_output(
         replen_out,
         release_out,
         ship_out,
+        lanes,
         warnings,
     }
 }
@@ -69,7 +80,7 @@ pub fn extract_and_write_back(
     model: &LpModel,
     req: &OptimizeRequestPayload,
 ) -> (Vec<FactRow>, Vec<PlanEditRow>) {
-    let out = extract_postprocess_output(x, model, req);
+    let out = extract_postprocess_output(x, None, model, req);
     (out.updated_facts, out.edits)
 }
 

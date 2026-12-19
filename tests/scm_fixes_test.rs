@@ -116,3 +116,30 @@ fn supply_clip_ignores_solver_noise() {
         .collect();
     assert_eq!(arrivals, vec![0, 100, 100, 100]);
 }
+
+/// Dynamic sourcing: the LP sources the DC from the cheaper PL-B (not the single-source winner
+/// PL-A) and buys the rest at PL-B. Every source's PSI must show what it ships (matching
+/// transport_flows), and clipping must not cause a shortage the LP does not have.
+#[test]
+fn dynamic_sourcing_psi_shows_every_source() {
+    for solver in solvers() {
+        let mut req = request(solver, false);
+        req.config.dynamic_sourcing = true;
+        for inv in req.init_inventory.iter_mut() {
+            inv.qty = 150.0;
+        }
+        let resp = run_optimization(&req).unwrap();
+        let psi_out = |loc: &str| -> f64 {
+            resp.sku_psi_details.iter().filter(|r| r.location == loc).map(|r| r.transport_out_qty).sum()
+        };
+        let dc_in: i64 =
+            resp.sku_psi_details.iter().filter(|r| r.location == "DC").map(|r| r.transport_in_qty).sum();
+        assert!(psi_out("PL-B") > 0.0, "{solver}: PL-B ships under dynamic sourcing");
+        assert_eq!(psi_out("PL-A") + psi_out("PL-B"), dc_in as f64, "{solver}: outbound = DC inbound");
+        for loc in ["PL-A", "PL-B"] {
+            assert_eq!(psi_out(loc), shipped_from(&resp, loc) as f64, "{solver}: {loc} PSI = flows");
+        }
+        let shortage: f64 = resp.sku_psi_details.iter().map(|r| r.shortage_qty).sum();
+        assert_eq!(shortage, 0.0, "{solver}: no shortage");
+    }
+}

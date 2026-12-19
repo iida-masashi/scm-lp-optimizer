@@ -44,7 +44,7 @@
 | `formulation_mode` | `String` | `"scipy"` | `"scipy"`（輸送エッジ変数 `TR` を展開）または `"glop"`（補充変数 `R` に直接クォータ係数を適用） |
 | `ss_penalty_cost_ratio` | `f64` | `1.0` | 安全在庫割れペナルティを供給単位コストに比例して引き上げる係数。利益最大化では別に上限がかかる |
 | `terminal_inventory_value_ratio` | `f64` | `0.95` | 最終週の在庫を供給単位コストの何倍で評価するか（0〜0.99）。評価するのは最終週の安全在庫目標までの在庫だけ |
-| `dynamic_sourcing` | `bool` | `false` | クォータ指定のない複数ルートの着地で、経路選択を LP に任せる |
+| `dynamic_sourcing` | `bool` | `false` | クォータ指定のない複数ルートの着地で、経路選択を LP に任せる。経路ごとの出荷量は LP の経路別輸送量で整数化し、PSI の出荷欄・供給クリップ・`transport_flows` はどれもこの経路別出荷量を使う（互換モードでは単一調達で選ばれた経路のみ） |
 | `solver` | `String` | `"lp"` | `"lp"` / `"highs"` / `"milp"`（下記「MILP バックエンド」参照） |
 | `milp_time_limit_secs` | `f64` | `60.0` | MILP の時間制限（秒） |
 | `milp_relative_gap` | `f64` | `0.005` | MILP の相対ギャップ |

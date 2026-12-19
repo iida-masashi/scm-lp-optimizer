@@ -522,6 +522,7 @@ scm-lp-optimizer/
 │   ├── postprocess/                   # LP解 → 整数計画への後処理パイプライン
 │   │   ├── mod.rs                     # パイプライン (extract_postprocess_output)・facts への書き戻し
 │   │   ├── rounding.rs                # ロット丸め・確定セル復元・輸送量の初期化
+│   │   ├── lanes.rs                   # 調達元ごとの引当（動的調達は経路別の出荷表）
 │   │   ├── capacity_clip.rs           # ライン/拠点能力クリップ（数量・時間モード共通、代替ライン溢れ）
 │   │   ├── transport_clip.rs          # 上流供給連動クリップ (PMU-9b)
 │   │   └── excess_clip.rs             # 過剰在庫クリップ (L-10)
@@ -553,7 +554,7 @@ scm-lp-optimizer/
     ├── milp_solver_test.rs            # MILP ソルバーの停止・時間制限
     ├── profit_objective_test.rs       # 利益最大化モード
     ├── parity_test.rs                 # openSCM との数値パリティ（7シナリオ、互換モード）
-    ├── scm_fixes_test.rs              # SCM/MRP 修正（輸送フロー配分・誤差の丸め・期末在庫評価）の回帰テスト
+    ├── scm_fixes_test.rs              # SCM/MRP 修正（輸送フロー配分・誤差の丸め・期末在庫評価・動的調達のPSI）の回帰テスト
     └── parity/                        # パリティ用フィクスチャと生成スクリプト gen_parity.py
 ```
 

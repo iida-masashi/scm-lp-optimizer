@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use crate::lp_model::{var_idx, FormulatedLp, LpModel, SLOT_U};
-use crate::postprocess::{bom_out_qty, transport_out_qty, PairWeekKey, RequestLookup};
+use crate::postprocess::{bom_out_qty, split_by_weight, transport_out_qty, Lanes, PairWeekKey, RequestLookup};
 use crate::schema::{
     Bottleneck, LineSkuBreakdown, LineUtilizationRow, OptimizeRequestPayload, SkuPsiDetailRow,
     TransportFlowRow, TransportRouteRow,
@@ -186,6 +186,7 @@ fn line_week_row(
 /// Every route gets a row per week, 0 when unused.
 pub fn compute_transport_flows(
     ship_out: &HashMap<PairWeekKey, i64>,
+    lanes: &Lanes,
     x: &[f64],
     lp: &FormulatedLp,
     model: &LpModel,
@@ -204,9 +205,17 @@ pub fn compute_transport_flows(
         let weights: Vec<RouteWeight> = routes.iter().map(|r| route_weight(model, lp, p, r)).collect();
 
         for (t, arrival_w) in model.weeks.iter().enumerate() {
-            let total = *ship_out.get(&(p, t)).unwrap_or(&0);
-            let w: Vec<f64> = weights.iter().map(|rw| rw.at(x, t)).collect();
-            let qtys = split_by_weight(total, &w);
+            let qtys: Vec<i64> = if lanes.dynamic_dsts.contains(&p) {
+                // Dynamic sourcing: the per-lane shipments after rounding and clipping.
+                routes
+                    .iter()
+                    .map(|r| route_edge(model, p, r).and_then(|e| lanes.lane_qty(e, t)).unwrap_or(0))
+                    .collect()
+            } else {
+                let total = *ship_out.get(&(p, t)).unwrap_or(&0);
+                let w: Vec<f64> = weights.iter().map(|rw| rw.at(x, t)).collect();
+                split_by_weight(total, &w)
+            };
 
             for (r, route_qty) in routes.iter().zip(qtys) {
                 let lt = r.transport_lt.unwrap_or(0).max(0);
@@ -251,6 +260,18 @@ impl RouteWeight {
     }
 }
 
+/// Index in `transport_edges` of route `r` into destination `dst_p`, if it is an edge.
+fn route_edge(model: &LpModel, dst_p: usize, r: &TransportRouteRow) -> Option<usize> {
+    let &src_p = model.pair_idx_map.get(&(r.from_location.clone(), r.sku.clone()))?;
+    let lt = r.transport_lt.unwrap_or(0);
+    model
+        .transport_edges
+        .iter()
+        .position(|&(s, d, l, _)| s == src_p && d == dst_p && l == lt)
+}
+
+/// Share of the destination's arrivals route `r` carries when lanes are not tracked: the LP flow
+/// under dynamic sourcing (legacy mode), else the route multiplier.
 fn route_weight(model: &LpModel, lp: &FormulatedLp, dst_p: usize, r: &TransportRouteRow) -> RouteWeight {
     let Some(&src_p) = model.pair_idx_map.get(&(r.from_location.clone(), r.sku.clone())) else {
         return RouteWeight::Fixed(0.0);
@@ -258,11 +279,7 @@ fn route_weight(model: &LpModel, lp: &FormulatedLp, dst_p: usize, r: &TransportR
     let lt = r.transport_lt.unwrap_or(0);
     let is_dynamic = model.dynamic_transport_edges.iter().any(|e| e.1 == dst_p);
     if let (true, Some(tr_base)) = (is_dynamic, lp.tr_base) {
-        if let Some(e_idx) = model
-            .transport_edges
-            .iter()
-            .position(|&(s, d, l, _)| s == src_p && d == dst_p && l == lt)
-        {
+        if let Some(e_idx) = route_edge(model, dst_p, r) {
             return RouteWeight::Flow { base: tr_base + e_idx * model.t_len };
         }
     }
@@ -274,27 +291,6 @@ fn route_weight(model: &LpModel, lp: &FormulatedLp, dst_p: usize, r: &TransportR
     RouteWeight::Fixed(mult)
 }
 
-/// Split an integer total by non-negative weights; the last weighted route takes the rounding
-/// remainder so the parts add up to `total`. All weights 0 -> equal split.
-fn split_by_weight(total: i64, weights: &[f64]) -> Vec<i64> {
-    let n = weights.len();
-    let sum: f64 = weights.iter().sum();
-    let w: Vec<f64> = if sum > 1e-9 { weights.to_vec() } else { vec![1.0; n] };
-    let sum: f64 = w.iter().sum();
-    let last = w.iter().rposition(|&v| v > 0.0).unwrap_or(n.saturating_sub(1));
-    let mut out = vec![0i64; n];
-    let mut allocated = 0i64;
-    for i in 0..n {
-        if i == last {
-            out[i] = (total - allocated).max(0);
-        } else if w[i] > 0.0 {
-            out[i] = ((total as f64) * w[i] / sum).round() as i64;
-            allocated += out[i];
-        }
-    }
-    out
-}
-
 /// Compute SKU-level weekly PSI (Opening Inv, Production, Transport In, Procurement In,
 /// Scheduled Receipts, Sales, BOM Demand, Transport Out, Ending Inv, Safety Stock, Shortage).
 pub fn compute_sku_psi_details(
@@ -302,6 +298,7 @@ pub fn compute_sku_psi_details(
     replen_out: &HashMap<PairWeekKey, i64>,
     release_out: &HashMap<PairWeekKey, i64>,
     ship_out: &HashMap<PairWeekKey, i64>,
+    lanes: &Lanes,
     x: &[f64],
     model: &LpModel,
     req: &OptimizeRequestPayload,
@@ -334,7 +331,7 @@ pub fn compute_sku_psi_details(
 
             let sales_qty = model.fact(p, t).map(|f| f.sales_qty).unwrap_or(0.0);
             let bom_demand = bom_out_qty(model, prod_raw, p, t);
-            let transport_out = transport_out_qty(model, ship_out, p, t);
+            let transport_out = transport_out_qty(model, lanes, ship_out, p, t);
 
             let prod_request = match requests.get(&pair.location, &pair.sku, w) {
                 Some(("production_qty", q)) => q,

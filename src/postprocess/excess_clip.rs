@@ -2,9 +2,9 @@
 
 use std::collections::HashMap;
 
-use crate::graph::supplier_to_consumer_order;
 use crate::lp_model::LpModel;
 
+use super::lanes::Lanes;
 use super::PairWeekKey;
 
 /// For lot-sized production, remove whole lots while the projected ending inventory stays above
@@ -13,10 +13,11 @@ pub fn clip_excess_inventory(
     prod_raw: &mut HashMap<PairWeekKey, i64>,
     replen_out: &HashMap<PairWeekKey, i64>,
     ship_out: &HashMap<PairWeekKey, i64>,
+    lanes: &Lanes,
     model: &LpModel,
     default_buffer_ratio: f64,
 ) {
-    let order = supplier_to_consumer_order(model.n, &model.bom_consumers, &model.transport_consumers);
+    let order = lanes.consumer_first_order(model);
 
     for p in order {
         if !model.all_pairs[p].can_produce {
@@ -32,7 +33,7 @@ pub fn clip_excess_inventory(
 
         for t in 0..model.t_len {
             let sales = model.fact(p, t).map(|r| r.sales_qty).unwrap_or(0.0);
-            let transport_out = transport_out_qty(model, ship_out, p, t);
+            let transport_out = transport_out_qty(model, lanes, ship_out, p, t);
             let bom_out = bom_out_qty(model, prod_raw, p, t);
             let mut replen = *replen_out.get(&(p, t)).unwrap_or(&0) as f64;
             if let Some(ref rec) = model.receipts {
@@ -84,10 +85,16 @@ fn shave_lots(mut prod: i64, inv: f64, f: &WeekFlows, ceiling: f64, moq: i64, lo
 }
 
 /// Quantity shipped out of supplier `p` in week `t` (destination arrivals shifted by lead time).
-pub(crate) fn transport_out_qty(model: &LpModel, ship_out: &HashMap<PairWeekKey, i64>, p: usize, t: usize) -> f64 {
+pub(crate) fn transport_out_qty(
+    model: &LpModel,
+    lanes: &Lanes,
+    ship_out: &HashMap<PairWeekKey, i64>,
+    p: usize,
+    t: usize,
+) -> f64 {
     let mut out = 0.0;
-    for (dst_p, td, mult) in model.transport_draws(p, t) {
-        out += mult * (*ship_out.get(&(dst_p, td)).unwrap_or(&0) as f64);
+    for leg in lanes.legs(model, p, t) {
+        out += lanes.qty(&leg, ship_out);
     }
     out
 }

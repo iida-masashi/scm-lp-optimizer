@@ -3,10 +3,10 @@
 
 use std::collections::HashMap;
 
-use crate::graph::supplier_to_consumer_order;
-use crate::lp_model::{var_idx, LpModel, SLOT_E, SLOT_I, SLOT_P, SLOT_R};
+use crate::lp_model::{var_idx, LpModel, SLOT_E, SLOT_I, SLOT_P, SLOT_R, ZERO_TOL};
 use crate::schema::ModelWarning;
 
+use super::lanes::{Leg, LegKind, Lanes};
 use super::PairWeekKey;
 
 /// Integer plan quantities being clipped, plus the LP solution they were rounded from.
@@ -16,12 +16,23 @@ struct ClipState<'a> {
     prod_raw: &'a mut HashMap<PairWeekKey, i64>,
     replen_out: &'a mut HashMap<PairWeekKey, i64>,
     ship_out: &'a mut HashMap<PairWeekKey, i64>,
+    lanes: &'a mut Lanes,
 }
 
 impl ClipState<'_> {
     /// A deficit at or below this is solver noise, not a real shortfall (never below openSCM's 1e-6).
     fn deficit_tol(&self) -> f64 {
         self.model.zero_tol.max(1e-6)
+    }
+
+    /// Slack when flooring the quantity to keep, so a deficit that exceeds whole units only by
+    /// noise (1.0000002) costs one unit, not two (openSCM's 1e-9 in legacy mode).
+    fn floor_slack(&self) -> f64 {
+        if self.model.zero_tol > ZERO_TOL {
+            self.model.zero_tol
+        } else {
+            1e-9
+        }
     }
 
     fn lp(&self, p: usize, t: usize, slot: usize) -> f64 {
@@ -34,6 +45,14 @@ impl ClipState<'_> {
         *self.ship_out.get(&(p, t)).unwrap_or(&0)
     }
 
+    /// Integer quantity on the leg: the destination's arrivals for a share leg, the lane for a lane.
+    fn leg_shipped(&self, leg: &Leg) -> i64 {
+        match leg.kind {
+            LegKind::Share(_) => self.ship(leg.dst, leg.td),
+            LegKind::Lane(e) => self.lanes.lane_qty(e, leg.td).unwrap_or(0),
+        }
+    }
+
     /// Firmed receipts (fence / `is_fixed` / firm purchase) must never be cut.
     fn receipt_is_firm(&self, p: usize, t: usize) -> bool {
         self.model.protected_r.contains(&(p, t)) || self.model.firm_purchase.contains_key(&(p, t))
@@ -41,7 +60,7 @@ impl ClipState<'_> {
 
     /// Change in supplier `p`'s week-`t` balance caused by rounding: its own supply minus what
     /// BOM parents and transport destinations draw on it, each relative to the LP solution.
-    fn rounding_delta(&self, p: usize, t: usize, legs: &[(usize, usize, f64)]) -> f64 {
+    fn rounding_delta(&self, p: usize, t: usize, legs: &[Leg]) -> f64 {
         let p_disc = self.prod(p, t) as f64;
         let s_disc = self.ship(p, t) as f64;
         let r_disc = *self.replen_out.get(&(p, t)).unwrap_or(&0) as f64;
@@ -57,34 +76,44 @@ impl ClipState<'_> {
             d_bom += bom_qty * (self.prod(parent_p, tp) as f64 - self.lp(parent_p, tp, SLOT_P));
         }
 
-        let d_out: f64 = legs
-            .iter()
-            .map(|&(dst_p, td, mult)| mult * (self.ship(dst_p, td) as f64 - self.lp(dst_p, td, SLOT_R)))
-            .sum();
+        let d_out: f64 = legs.iter().map(|leg| self.lanes.delta(leg, self.ship_out, self.x, self.model)).sum();
 
         d_supply - d_bom - d_out
     }
 
     /// Cut shipments drawing on the source, largest first, down to whole shipping lots.
     /// Returns the deficit left and adds what was recovered to `cum`.
-    fn cut_shipments(&mut self, legs: &[(usize, usize, f64)], mut deficit: f64, cum: &mut f64) -> f64 {
+    fn cut_shipments(&mut self, legs: &[Leg], mut deficit: f64, cum: &mut f64) -> f64 {
         let mut sorted_legs = legs.to_vec();
-        sorted_legs.sort_by(|a, b| self.ship(b.0, b.1).cmp(&self.ship(a.0, a.1)));
-        for (dst_p, td, mult) in sorted_legs {
+        sorted_legs.sort_by(|a, b| self.leg_shipped(b).cmp(&self.leg_shipped(a)));
+        for leg in sorted_legs {
             if deficit <= self.deficit_tol() {
                 break;
             }
+            let (dst_p, td) = (leg.dst, leg.td);
             if self.receipt_is_firm(dst_p, td) {
                 continue;
             }
-            let shipped = self.ship(dst_p, td);
+            let shipped = self.leg_shipped(&leg);
+            let mult = match leg.kind {
+                LegKind::Share(m) => m,
+                LegKind::Lane(_) => 1.0,
+            };
             if shipped <= 0 || mult <= 0.0 {
                 continue;
             }
             let (s_min, s_lot) = self.model.shipping_lots(dst_p);
-            let keep = round_down_to_lot(shipped as f64 - deficit / mult, s_min, s_lot);
+            let keep = round_down_to_lot(shipped as f64 - deficit / mult, s_min, s_lot, self.floor_slack());
             let cut = shipped - keep;
-            self.ship_out.insert((dst_p, td), keep);
+            match leg.kind {
+                LegKind::Share(_) => {
+                    self.ship_out.insert((dst_p, td), keep);
+                }
+                LegKind::Lane(e) => {
+                    self.lanes.ship.insert((e, td), keep);
+                    *self.ship_out.entry((dst_p, td)).or_insert(0) -= cut;
+                }
+            }
             if let Some(r_val) = self.replen_out.get_mut(&(dst_p, td)) {
                 *r_val -= cut;
             }
@@ -113,7 +142,7 @@ impl ClipState<'_> {
                 continue;
             }
             let (moq, lot) = self.model.production_lots(parent_p);
-            let keep = round_down_to_lot(made as f64 - deficit / qty, moq, lot);
+            let keep = round_down_to_lot(made as f64 - deficit / qty, moq, lot, self.floor_slack());
             let cut = made - keep;
             self.prod_raw.insert((parent_p, tp), keep);
             deficit -= (cut as f64) * qty;
@@ -123,10 +152,11 @@ impl ClipState<'_> {
     }
 }
 
-/// `max(0, raw)` rounded down to whole lots; a remainder below the MOQ becomes 0.
-fn round_down_to_lot(raw: f64, moq: i64, lot: i64) -> i64 {
+/// `max(0, raw)` rounded down to whole lots (`slack` absorbs noise below a whole unit); a
+/// remainder below the MOQ becomes 0.
+fn round_down_to_lot(raw: f64, moq: i64, lot: i64, slack: f64) -> i64 {
     let lot = lot.max(1);
-    let mut keep = (((raw.max(0.0) + 1e-9).floor() as i64) / lot) * lot;
+    let mut keep = (((raw.max(0.0) + slack).floor() as i64) / lot) * lot;
     if keep > 0 && keep < moq {
         keep = 0;
     }
@@ -140,23 +170,24 @@ pub fn clip_transport_to_supply(
     prod_raw: &mut HashMap<PairWeekKey, i64>,
     replen_out: &mut HashMap<PairWeekKey, i64>,
     ship_out: &mut HashMap<PairWeekKey, i64>,
+    lanes: &mut Lanes,
     x: &[f64],
     model: &LpModel,
     warnings: &mut Vec<ModelWarning>,
 ) {
-    let mut order = supplier_to_consumer_order(model.n, &model.bom_consumers, &model.transport_consumers);
+    let mut order = lanes.consumer_first_order(model);
     order.reverse();
-    let mut st = ClipState { model, x, prod_raw, replen_out, ship_out };
+    let mut st = ClipState { model, x, prod_raw, replen_out, ship_out, lanes };
 
     for p in order {
-        let has_drains = model.transport_consumers.get(&p).map_or(false, |v| !v.is_empty());
+        let has_drains = st.lanes.supplies(model, p);
         let has_bom = model.bom_consumers.get(&p).map_or(false, |v| !v.is_empty());
         if !has_drains && !has_bom {
             continue;
         }
         let mut cum = 0.0;
         for t in 0..model.t_len {
-            let legs = model.transport_draws(p, t);
+            let legs = st.lanes.legs(model, p, t);
             cum += st.rounding_delta(p, t, &legs);
             let mut deficit = -(st.lp(p, t, SLOT_I) + cum);
             let tol = st.deficit_tol();

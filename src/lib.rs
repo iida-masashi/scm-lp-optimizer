@@ -113,16 +113,17 @@ fn assemble_response(
     let alt_line_usage = report::alt_line_usage_rows(model, lp, x);
     warnings.extend(report::persistence_warnings(model, &alt_line_usage));
 
-    let post = extract_postprocess_output(x, model, req);
+    let post = extract_postprocess_output(x, Some(lp), model, req);
     warnings.extend(post.warnings.iter().cloned());
 
     let line_utilizations = compute_line_utilizations(&post.prod_raw, model, req, &solved.bottlenecks);
-    let transport_flows = compute_transport_flows(&post.ship_out, x, lp, model, req);
+    let transport_flows = compute_transport_flows(&post.ship_out, &post.lanes, x, lp, model, req);
     let sku_psi_details = compute_sku_psi_details(
         &post.prod_raw,
         &post.replen_out,
         &post.release_out,
         &post.ship_out,
+        &post.lanes,
         x,
         model,
         req,
