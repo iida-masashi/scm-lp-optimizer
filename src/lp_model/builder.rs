@@ -161,6 +161,7 @@ pub fn build_lp_model(req: &OptimizeRequestPayload) -> Result<Option<LpModel>, O
         protected_e: firm.protected_e,
         has_firm_cells: firm.has_firm_cells,
         relax_firm: false,
+        zero_tol: if req.config.legacy_openscm_parity { super::ZERO_TOL } else { super::PLAN_ZERO_TOL },
         warnings,
     }))
 }

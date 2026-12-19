@@ -43,11 +43,12 @@
 | `terminal_lookback_weeks` | `usize?` | `4` | 計画期間末尾の安全在庫計算時に外挿する直近需要の平均参照週数 |
 | `formulation_mode` | `String` | `"scipy"` | `"scipy"`（輸送エッジ変数 `TR` を展開）または `"glop"`（補充変数 `R` に直接クォータ係数を適用） |
 | `ss_penalty_cost_ratio` | `f64` | `1.0` | 安全在庫割れペナルティを供給単位コストに比例して引き上げる係数。利益最大化では別に上限がかかる |
-| `terminal_inventory_value_ratio` | `f64` | `0.95` | 最終週の在庫を供給単位コストの何倍で評価するか（0〜0.99） |
+| `terminal_inventory_value_ratio` | `f64` | `0.95` | 最終週の在庫を供給単位コストの何倍で評価するか（0〜0.99）。評価するのは最終週の安全在庫目標までの在庫だけ |
 | `dynamic_sourcing` | `bool` | `false` | クォータ指定のない複数ルートの着地で、経路選択を LP に任せる |
 | `solver` | `String` | `"lp"` | `"lp"` / `"highs"` / `"milp"`（下記「MILP バックエンド」参照） |
 | `milp_time_limit_secs` | `f64` | `60.0` | MILP の時間制限（秒） |
 | `milp_relative_gap` | `f64` | `0.005` | MILP の相対ギャップ |
+| `legacy_openscm_parity` | `bool` | `false` | openSCM の挙動をそのまま再現する互換モード。`true` にすると、期末在庫評価を全量に付け、LP 解の 1e-7 超の値をロット丸めの対象にする（既定では評価は安全在庫目標まで、1e-3 以下の値は誤差として 0 扱い） |
 
 ---
 
@@ -203,7 +204,7 @@
 | `edits` | `Vec<PlanEditRow>` | 入力から変化があったセルの差分（`location`, `sku`, `week_start` と上記5数量） |
 | `bottlenecks` | `Vec<Bottleneck>` | バインドしている能力制約（`description`, `marginal_value`） |
 | `line_utilizations` | `Vec<LineUtilizationRow>` | ライン×週の稼働率、使用数量・時間、`shadow_price`、品目内訳 |
-| `transport_flows` | `Vec<TransportFlowRow>` | 出荷週・到着週・数量・単価・金額 |
+| `transport_flows` | `Vec<TransportFlowRow>` | 出荷週・到着週・数量・単価・金額。着地の入荷量を、計画で使った経路に配分する（動的調達は LP の経路別輸送量、それ以外はクォータ比率。単一調達で選ばれなかった経路は 0） |
 | `sku_psi_details` | `Vec<SkuPsiDetailRow>` | 拠点×品目×週の期首・入荷・需要・出荷・期末在庫（`ending_inv`）、安全在庫、欠品 |
 | `root_causes` | `Vec<RootCauseDiagnostic>` | 欠品・安全在庫割れの原因と対策案 |
 | `warnings` | `Vec<ModelWarning>` | `code`, `location?`, `sku?`, `week?`, `message` |

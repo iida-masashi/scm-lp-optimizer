@@ -142,11 +142,11 @@ Clarabel の主双対内点法により得られた双対変数（Dual Variables
 連続LPの最適解 $x^*$ を実務の離散ロット制約に適合させるため、以下の4段階の決定論的ポスト処理を実行します（`solver = "milp"` ではロット整数が解に含まれるため、丸めは実質的に恒等です）。確定セル（`is_fixed` / フェンス内 / 確定購買）は、いずれの段階でも確定数量のまま保持します：
 
 1. **ロットサイズ丸め (`round_lp_solution`)**:
-   - 各品目・拠点の最小ロット（MOQ: `min_production_qty`, `min_procurement_qty`, `min_shipping_qty`）および刻みロット（`production_lot_size`, `purchase_lot_size`, `shipping_lot_size`）に従い、連続解を切り上げ丸め（Ceiling）します。内点法解の数値誤差（約 $10^{-8}$）で余計に切り上がらないよう、$\lceil q - 10^{-6}\max(1,q)\rceil$ を用います（openSCM は単体法のため $10^{-9}$）。
+   - 各品目・拠点の最小ロット（MOQ: `min_production_qty`, `min_procurement_qty`, `min_shipping_qty`）および刻みロット（`production_lot_size`, `purchase_lot_size`, `shipping_lot_size`）に従い、連続解を切り上げ丸め（Ceiling）します。丸めの前に、$10^{-3}$ 以下の値は 0 とみなします（Clarabel は本来 0 の列に $10^{-4}$ 程度の値を残すことがあり、そのまま丸めると1単位・1ロットに化けるため。`legacy_openscm_parity` では $10^{-7}$）。切り上げは、内点法解の数値誤差で余計に切り上がらないよう $\lceil q - 10^{-6}\max(1,q)\rceil$ を用います（openSCM は単体法のため $10^{-9}$）。
 2. **能力上限クリッピング (`clip_by_capacity`)**:
    - ロット切り上げによってライン能力または拠点能力を超過した場合、利益マージン（`price - cost`）が高い品目を優先して能力枠を割り当て、超過分をロット単位で切り詰めます。
 3. **PMU-9b 上流供給連動クリッピング (`clip_transport_to_supply`)**:
-   - 上流拠点での能力クリッピング等の結果、上流から出荷可能な実在庫よりも下流の計画補充量 $R$ が大きくなった場合、トポロジカル順序（上流 ➔ 下流）で実際に供給可能な数量以下に下流の入荷量をクリップします。まず下流の（確定でない）出荷をロット単位で削り、なお不足する場合は上流を消費する BOM 親の生産（確定でないセル）を削ります。それでも不足が残る場合は警告 `firm_draw_exceeds_supply` を返します。
+   - 上流拠点での能力クリッピング等の結果、上流から出荷可能な実在庫よりも下流の計画補充量 $R$ が大きくなった場合、トポロジカル順序（上流 ➔ 下流）で実際に供給可能な数量以下に下流の入荷量をクリップします。まず下流の（確定でない）出荷をロット単位で削り、なお不足する場合は上流を消費する BOM 親の生産（確定でないセル）を削ります。それでも不足が残る場合は警告 `firm_draw_exceeds_supply` を返します。不足が上記の誤差閾値（既定 $10^{-3}$、互換モードでは $10^{-6}$）以下なら削りません。
 4. **L-10 過剰在庫クリッピング (`clip_excess_inventory`)**:
    - ロット丸め等の影響で期末在庫が安全在庫ターゲットの一定倍率（`excess_inventory_buffer_ratio`、デフォルト `1.2` 倍）を超える場合、欠品を起こさない範囲で生産ロットを1ロットずつ削減します（確定した生産セルは削りません）。
 
@@ -155,7 +155,7 @@ Clarabel の主双対内点法により得られた双対変数（Dual Variables
 ## 8. openSCM 同期で追加された目的関数項（2026-11 時点）
 
 - **供給単位コスト $v_p$**: 供給側から順に、製造（付加価値コスト＋子部品の $v$ の BOM 係数和）／拠点間補充（$\sum \text{mult}\cdot(c_{\text{route}}+v_{\text{src}})$）／購買の最小値。
-- **終端在庫評価**: 最終週の在庫係数を $c^I - \kappa v_p$ とする（`terminal_inventory_value_ratio` = $\kappa$、既定 0.95、[0, 0.99] にクランプ）。
+- **終端在庫評価**: 評価単価は $\kappa v_p$（`terminal_inventory_value_ratio` = $\kappa$、既定 0.95、[0, 0.99] にクランプ。利益最大化で `terminal_inventory_value` があればその値、上限 $0.99 v_p$）。評価するのは最終週の安全在庫目標 $\mathrm{SS}_{p,T}$ までで、列 $V_p\in[0,\mathrm{SS}_{p,T}]$、$V_p \le I_{p,T}$ に係数 $-\kappa v_p$ を付けます。$v_p$ は上流の輸送費を含むため、全量を評価すると計画末に在庫を下流へ押し込むほど得になってしまうからです。`legacy_openscm_parity: true` では openSCM どおり最終週の在庫係数を $c^I - \kappa v_p$ とします。
 - **安全在庫割れペナルティ**: $v_p>0$ のとき $\max(c^{SS},\ \min(k\,v_p,\ 0.5\,c^U))$（`ss_penalty_cost_ratio` = $k$、既定 1.0）。
 - **拠点の `allocation_priority`**（コスト最小化モードのみ）: 欠品コストを $1+0.05\cdot\max(0,\ \text{max\_prio}-\text{prio}+1)$ 倍する。
 - **輸送補充コスト**: 着地ごとの $\sum \text{mult}\cdot\text{route\_unit\_cost}$（正の単価、なければ `replenishment_cost`）。

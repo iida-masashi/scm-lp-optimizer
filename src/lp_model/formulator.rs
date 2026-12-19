@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::schema::SolverConfig;
+use crate::schema::{FactRow, SolverConfig};
 
 use super::cost::{
     compute_pair_cost, compute_supply_unit_costs, profit_ss_penalty_cap, shortage_cost_at,
@@ -34,6 +34,8 @@ pub struct FormulatedLp {
     pub line_row_idx: HashMap<(String, String, usize), usize>,
     /// `(location, line) -> (time_based, line_hours, max_qty_capacity)`.
     pub line_mode: HashMap<(String, String), (bool, f64, f64)>,
+    /// First column of the Network-Design `TR` block (`transport_edges.len() * t_len` columns).
+    pub tr_base: Option<usize>,
 }
 
 /// openSCM `_highs_apply_relax_firm`: patch an already formulated (strict) LP in place so that
@@ -74,7 +76,7 @@ pub fn formulate_lp(model: &LpModel, cfg: &SolverConfig) -> FormulatedLp {
     let base_vars = n * t_len * V_SLOTS;
 
     let mut bounds = build_variable_bounds(model, base_vars);
-    let mut c = build_objective(model, cfg, base_vars);
+    let (mut c, terminal_credit) = build_objective(model, cfg, base_vars);
 
     let use_network_design =
         cfg.formulation_mode != "glop" && !model.has_quota_split && !model.transport_edges.is_empty();
@@ -95,15 +97,11 @@ pub fn formulate_lp(model: &LpModel, cfg: &SolverConfig) -> FormulatedLp {
         &line_time_based,
     );
 
-    if use_network_design {
-        add_network_design_vars(
-            model,
-            &mut num_vars,
-            &mut bounds,
-            &mut c,
-            &mut eq_rows,
-        );
-    }
+    let tr_base = use_network_design.then(|| {
+        let base = num_vars;
+        add_network_design_vars(model, &mut num_vars, &mut bounds, &mut c, &mut eq_rows);
+        base
+    });
 
     if cfg.plan_stability_lambda > 0.0 {
         add_plan_stability_vars(
@@ -114,6 +112,10 @@ pub fn formulate_lp(model: &LpModel, cfg: &SolverConfig) -> FormulatedLp {
             &mut c,
             &mut ub_rows,
         );
+    }
+
+    if !cfg.legacy_openscm_parity {
+        add_terminal_value_vars(model, &terminal_credit, &mut num_vars, &mut bounds, &mut c, &mut ub_rows);
     }
 
     let line_mode: HashMap<(String, String), (bool, f64, f64)> = line_time_based
@@ -134,6 +136,7 @@ pub fn formulate_lp(model: &LpModel, cfg: &SolverConfig) -> FormulatedLp {
         pa_base,
         line_row_idx,
         line_mode,
+        tr_base,
     }
 }
 
@@ -144,78 +147,95 @@ fn build_variable_bounds(model: &LpModel, base_vars: usize) -> Vec<(f64, f64)> {
     // Firm purchase pins E at the order week `t - e_lt` (arrival week is protected).
     let mut firm_e_at: HashMap<(usize, usize), f64> = HashMap::new();
     for (&(p, t), &a) in &model.firm_purchase {
-        let key = (model.all_pairs[p].location.clone(), model.all_pairs[p].sku.clone());
-        let e_lt = model.lookups.procurement_lt_map.get(&key).copied().unwrap_or(0);
-        let te = t as i64 - e_lt;
-        if te >= 0 {
-            firm_e_at.insert((p, te as usize), a);
+        if let Some(te) = model.order_week(p, t) {
+            firm_e_at.insert((p, te), a);
         }
     }
 
-    for (p, pair) in model.all_pairs.iter().enumerate() {
-        let key = (pair.location.clone(), pair.sku.clone());
-        let pcap = model.lookups.procurement_capacity_map.get(&key).copied();
-        let e_lt = if pair.can_procure {
-            *model.lookups.procurement_lt_map.get(&key).unwrap_or(&0)
-        } else {
-            0
-        };
-        let p_lt_val = *model.supply_p_lt.get(&p).unwrap_or(&0);
-        let r_lt_val = *model.supply_r_lt.get(&p).unwrap_or(&0);
-
+    for p in 0..model.n {
         for t in 0..t_len {
-            let t_i64 = t as i64;
-            let row = model
-                .facts_lookup
-                .get(&(pair.location.clone(), pair.sku.clone(), model.weeks[t].clone()));
-
-            if !pair.can_produce {
-                bounds[var_idx(p, t, SLOT_P, t_len)] = (0.0, 0.0);
-            } else if cell_protected(row, t, false) {
-                let p_qty = row.map(|r| r.production_qty as f64).unwrap_or(0.0);
-                bounds[var_idx(p, t, SLOT_P, t_len)] = (p_qty, p_qty);
-            } else if t_i64 < p_lt_val {
-                bounds[var_idx(p, t, SLOT_P, t_len)] = (0.0, 0.0);
+            let row = model.fact(p, t);
+            if let Some(b) = production_bound(model, p, t, row) {
+                bounds[var_idx(p, t, SLOT_P, t_len)] = b;
             }
-
-            if !pair.can_replenish {
-                bounds[var_idx(p, t, SLOT_R, t_len)] = (0.0, 0.0);
-            } else if cell_protected(row, t, true) {
-                let fp = model.firm_purchase.get(&(p, t)).copied().unwrap_or(0.0);
-                let r_qty = (row.map(|r| r.replenishment_qty as f64).unwrap_or(0.0) - fp).max(0.0);
-                bounds[var_idx(p, t, SLOT_R, t_len)] = (r_qty, r_qty);
-            } else if t_i64 < r_lt_val {
-                bounds[var_idx(p, t, SLOT_R, t_len)] = (0.0, 0.0);
+            if let Some(b) = replenishment_bound(model, p, t, row) {
+                bounds[var_idx(p, t, SLOT_R, t_len)] = b;
             }
-
-            if !pair.can_procure {
-                bounds[var_idx(p, t, SLOT_E, t_len)] = (0.0, 0.0);
-            } else if e_lt > 0 && (t_i64 + e_lt) > (t_len as i64 - 1) {
-                bounds[var_idx(p, t, SLOT_E, t_len)] = (0.0, 0.0);
-            } else if let Some(cap) = pcap {
-                bounds[var_idx(p, t, SLOT_E, t_len)] = (0.0, cap);
+            if let Some(b) = firm_e_at.get(&(p, t)).map(|&a| (a, a)).or_else(|| procurement_bound(model, p, t)) {
+                bounds[var_idx(p, t, SLOT_E, t_len)] = b;
             }
-
-            if let Some(&a) = firm_e_at.get(&(p, t)) {
-                bounds[var_idx(p, t, SLOT_E, t_len)] = (a, a);
-            }
-
-            let u_ub = if model.backorder_pairs.contains(&p) {
-                model.demand[p][0..=t].iter().sum()
-            } else {
-                model.demand[p][t]
-            };
-            bounds[var_idx(p, t, SLOT_U, t_len)] = (0.0, u_ub);
+            bounds[var_idx(p, t, SLOT_U, t_len)] = (0.0, shortage_upper_bound(model, p, t));
         }
     }
 
     bounds
 }
 
-fn build_objective(model: &LpModel, cfg: &SolverConfig, base_vars: usize) -> Vec<f64> {
+/// `P` is 0 where the pair cannot produce or inside the production lead time, and pinned to the
+/// committed quantity in a protected cell. `None` keeps the default `[0, inf)`.
+fn production_bound(model: &LpModel, p: usize, t: usize, row: Option<&FactRow>) -> Option<(f64, f64)> {
+    if !model.all_pairs[p].can_produce {
+        return Some((0.0, 0.0));
+    }
+    if cell_protected(row, t, false) {
+        let q = row.map(|r| r.production_qty as f64).unwrap_or(0.0);
+        return Some((q, q));
+    }
+    let p_lt = *model.supply_p_lt.get(&p).unwrap_or(&0);
+    ((t as i64) < p_lt).then_some((0.0, 0.0))
+}
+
+/// `R` (transport arrivals) is 0 where the pair has no route or inside the longest transport lead
+/// time, and pinned to the committed quantity less the firm purchase in a protected cell.
+fn replenishment_bound(model: &LpModel, p: usize, t: usize, row: Option<&FactRow>) -> Option<(f64, f64)> {
+    if !model.all_pairs[p].can_replenish {
+        return Some((0.0, 0.0));
+    }
+    if cell_protected(row, t, true) {
+        let fp = model.firm_purchase.get(&(p, t)).copied().unwrap_or(0.0);
+        let q = (row.map(|r| r.replenishment_qty as f64).unwrap_or(0.0) - fp).max(0.0);
+        return Some((q, q));
+    }
+    let r_lt = *model.supply_r_lt.get(&p).unwrap_or(&0);
+    ((t as i64) < r_lt).then_some((0.0, 0.0))
+}
+
+/// `E` (purchase orders, indexed by order week) is 0 where the pair cannot procure or the order
+/// would arrive after the horizon, and capped by the weekly procurement capacity.
+fn procurement_bound(model: &LpModel, p: usize, t: usize) -> Option<(f64, f64)> {
+    if !model.all_pairs[p].can_procure {
+        return Some((0.0, 0.0));
+    }
+    let e_lt = model.procurement_lt(p);
+    if e_lt > 0 && (t as i64 + e_lt) > (model.t_len as i64 - 1) {
+        return Some((0.0, 0.0));
+    }
+    model
+        .lookups
+        .procurement_capacity_map
+        .get(&model.key(p))
+        .map(|&cap| (0.0, cap))
+}
+
+/// Shortage `U` is bounded by the week's demand, or by cumulative demand for backorder SKUs
+/// (where `U` is the open backlog).
+fn shortage_upper_bound(model: &LpModel, p: usize, t: usize) -> f64 {
+    if model.backorder_pairs.contains(&p) {
+        model.demand[p][0..=t].iter().sum()
+    } else {
+        model.demand[p][t]
+    }
+}
+
+/// Objective coefficients of the base columns, plus each pair's terminal-inventory credit per
+/// unit. In `legacy_openscm_parity` mode the credit is netted into the last week's `I` cost
+/// (all ending stock is valued); otherwise it goes to a capped column (see
+/// [`add_terminal_value_vars`]).
+fn build_objective(model: &LpModel, cfg: &SolverConfig, base_vars: usize) -> (Vec<f64>, Vec<f64>) {
     let n = model.n;
     let t_len = model.t_len;
     let mut c = vec![0.0; base_vars];
+    let mut terminal_credit = vec![0.0; n];
     let max_prio = model
         .lookups
         .allocation_priority_map
@@ -265,11 +285,44 @@ fn build_objective(model: &LpModel, cfg: &SolverConfig, base_vars: usize) -> Vec
                 Some(&tv) if cfg.profit_maximization => tv.min(0.99 * v),
                 _ => kappa * v,
             };
-            c[var_idx(p, t_len - 1, SLOT_I, t_len)] = pc.hc - credit;
+            terminal_credit[p] = credit;
+            if cfg.legacy_openscm_parity {
+                c[var_idx(p, t_len - 1, SLOT_I, t_len)] = pc.hc - credit;
+            }
         }
     }
 
-    c
+    (c, terminal_credit)
+}
+
+/// Terminal inventory valuation capped at the last week's safety-stock target: a column
+/// `V <= target`, `V - I[T-1] <= 0` carries the credit, so only stock up to the target is worth
+/// anything. Without the cap the credit (which includes upstream transport cost) rewards pushing
+/// surplus stock downstream at the end of the horizon.
+fn add_terminal_value_vars(
+    model: &LpModel,
+    credit: &[f64],
+    num_vars: &mut usize,
+    bounds: &mut Vec<(f64, f64)>,
+    c: &mut Vec<f64>,
+    ub_rows: &mut Vec<SparseRow>,
+) {
+    let t_len = model.t_len;
+    for p in 0..model.n {
+        let cap = model.target_inv[p][t_len - 1];
+        if credit[p] <= 0.0 || cap <= 0.0 {
+            continue;
+        }
+        let v = *num_vars;
+        *num_vars += 1;
+        bounds.push((0.0, cap));
+        c.push(-credit[p]);
+        ub_rows.push(SparseRow {
+            terms: vec![(v, 1.0), (var_idx(p, t_len - 1, SLOT_I, t_len), -1.0)],
+            rhs: 0.0,
+            bottleneck_desc: None,
+        });
+    }
 }
 
 fn build_inventory_balance_rows(model: &LpModel, use_network_design: bool) -> Vec<SparseRow> {
@@ -278,13 +331,7 @@ fn build_inventory_balance_rows(model: &LpModel, use_network_design: bool) -> Ve
     let mut eq_rows: Vec<SparseRow> = Vec::with_capacity(n * t_len);
 
     for (p, pair) in model.all_pairs.iter().enumerate() {
-        let key = (pair.location.clone(), pair.sku.clone());
-        let init_i = *model.lookups.init_inv_map.get(&key).unwrap_or(&0.0);
-        let e_lt = if pair.can_procure {
-            *model.lookups.procurement_lt_map.get(&key).unwrap_or(&0)
-        } else {
-            0
-        };
+        let init_i = *model.lookups.init_inv_map.get(&model.key(p)).unwrap_or(&0.0);
         for t in 0..t_len {
             let mut coeff_map: HashMap<usize, f64> = HashMap::new();
             let mut rhs = model.demand[p][t] - if t == 0 { init_i } else { 0.0 };
@@ -307,9 +354,10 @@ fn build_inventory_balance_rows(model: &LpModel, use_network_design: bool) -> Ve
             if pair.can_replenish {
                 coeff_map.insert(var_idx(p, t, SLOT_R, t_len), 1.0);
             }
-            if pair.can_procure && (t as i64) - e_lt >= 0 {
-                let t_order = ((t as i64) - e_lt) as usize;
-                coeff_map.insert(var_idx(p, t_order, SLOT_E, t_len), 1.0);
+            if pair.can_procure {
+                if let Some(t_order) = model.order_week(p, t) {
+                    coeff_map.insert(var_idx(p, t_order, SLOT_E, t_len), 1.0);
+                }
             }
             coeff_map.insert(var_idx(p, t, SLOT_U, t_len), 1.0);
             if model.backorder_pairs.contains(&p) && t > 0 {
@@ -317,50 +365,16 @@ fn build_inventory_balance_rows(model: &LpModel, use_network_design: bool) -> Ve
             }
             coeff_map.insert(var_idx(p, t, SLOT_I, t_len), -1.0);
 
-            if let Some(bom_edges) = model.bom_consumers.get(&p) {
-                for (k, &(parent_p, bom_qty, prod_lt)) in bom_edges.iter().enumerate() {
-                    let lt_u = prod_lt.max(0) as usize;
-                    if t == 0 {
-                        let max_tp = lt_u.min(t_len - 1);
-                        for t_parent in 0..=max_tp {
-                            if !model.bom_windows.active(p, k, t_parent, prod_lt) {
-                                continue;
-                            }
-                            *coeff_map
-                                .entry(var_idx(parent_p, t_parent, SLOT_P, t_len))
-                                .or_insert(0.0) -= bom_qty;
-                        }
-                    } else {
-                        let t_parent = t + lt_u;
-                        if t_parent < t_len && model.bom_windows.active(p, k, t_parent, prod_lt) {
-                            *coeff_map
-                                .entry(var_idx(parent_p, t_parent, SLOT_P, t_len))
-                                .or_insert(0.0) -= bom_qty;
-                        }
-                    }
-                }
+            for (parent_p, t_parent, bom_qty) in model.bom_draws(p, t) {
+                *coeff_map
+                    .entry(var_idx(parent_p, t_parent, SLOT_P, t_len))
+                    .or_insert(0.0) -= bom_qty;
             }
-
             if !use_network_design {
-                if let Some(tr_edges) = model.transport_consumers.get(&p) {
-                    for &(dst_p, trans_lt, mult) in tr_edges {
-                        let lt_u = trans_lt.max(0) as usize;
-                        if t == 0 {
-                            let max_td = lt_u.min(t_len - 1);
-                            for t_downstream in 0..=max_td {
-                                *coeff_map
-                                    .entry(var_idx(dst_p, t_downstream, SLOT_R, t_len))
-                                    .or_insert(0.0) -= mult;
-                            }
-                        } else {
-                            let t_downstream = t + lt_u;
-                            if t_downstream < t_len {
-                                *coeff_map
-                                    .entry(var_idx(dst_p, t_downstream, SLOT_R, t_len))
-                                    .or_insert(0.0) -= mult;
-                            }
-                        }
-                    }
+                for (dst_p, t_downstream, mult) in model.transport_draws(p, t) {
+                    *coeff_map
+                        .entry(var_idx(dst_p, t_downstream, SLOT_R, t_len))
+                        .or_insert(0.0) -= mult;
                 }
             }
 
@@ -380,6 +394,7 @@ fn build_inventory_balance_rows(model: &LpModel, use_network_design: bool) -> Ve
     eq_rows
 }
 
+/// Capacity rows and the safety-stock floor, plus the line-row index and each line's mode.
 fn build_inequality_rows(
     model: &LpModel,
 ) -> (
@@ -387,135 +402,115 @@ fn build_inequality_rows(
     HashMap<(String, String, usize), usize>,
     HashMap<(String, String), bool>,
 ) {
-    let n = model.n;
-    let t_len = model.t_len;
     let mut ub_rows: Vec<SparseRow> = Vec::new();
+    let groups = production_groups(model);
+    let (line_row_idx, line_time_based) = push_line_capacity_rows(model, &groups, &mut ub_rows);
+    push_location_capacity_rows(model, &groups.unassigned_locations, &mut ub_rows);
+    push_safety_stock_rows(model, &mut ub_rows);
+    push_storage_rows(model, &mut ub_rows);
+    (ub_rows, line_row_idx, line_time_based)
+}
 
-    // Preserve deterministic iteration order matching `all_pairs` insertion order
+/// Producible pairs grouped by their primary line, in `all_pairs` insertion order.
+struct ProductionGroups {
+    lines: Vec<((String, String), Vec<usize>)>,
+    /// Locations that have at least one producible pair without a line.
+    unassigned_locations: Vec<String>,
+}
+
+fn production_groups(model: &LpModel) -> ProductionGroups {
     let mut line_order: Vec<(String, String)> = Vec::new();
     let mut line_to_pairs: HashMap<(String, String), Vec<usize>> = HashMap::new();
-    let mut unassigned_order: Vec<String> = Vec::new();
-    let mut unassigned_pairs: HashMap<String, Vec<usize>> = HashMap::new();
-
+    let mut unassigned_locations: Vec<String> = Vec::new();
     for (p, pair) in model.all_pairs.iter().enumerate() {
-        if pair.can_produce {
-            let key = (pair.location.clone(), pair.sku.clone());
-            if let Some(line) = model.lookups.sku_to_line.get(&key) {
-                let lk = (pair.location.clone(), line.clone());
-                if !line_to_pairs.contains_key(&lk) {
-                    line_order.push(lk.clone());
-                }
-                line_to_pairs.entry(lk).or_default().push(p);
-            } else {
-                if !unassigned_pairs.contains_key(&pair.location) {
-                    unassigned_order.push(pair.location.clone());
-                }
-                unassigned_pairs
-                    .entry(pair.location.clone())
-                    .or_default()
-                    .push(p);
+        if !pair.can_produce {
+            continue;
+        }
+        if let Some(line) = model.lookups.sku_to_line.get(&model.key(p)) {
+            let lk = (pair.location.clone(), line.clone());
+            if !line_to_pairs.contains_key(&lk) {
+                line_order.push(lk.clone());
             }
+            line_to_pairs.entry(lk).or_default().push(p);
+        } else if !unassigned_locations.contains(&pair.location) {
+            unassigned_locations.push(pair.location.clone());
         }
     }
+    let lines = line_order
+        .into_iter()
+        .map(|lk| {
+            let pairs = line_to_pairs.remove(&lk).unwrap_or_default();
+            (lk, pairs)
+        })
+        .collect();
+    ProductionGroups { lines, unassigned_locations }
+}
 
+/// Per line and week: hours rows (`sum(P / (rate * yield)) <= hours`) when every SKU on the line
+/// has a rate, else quantity rows (`sum(P) <= capacity`).
+fn push_line_capacity_rows(
+    model: &LpModel,
+    groups: &ProductionGroups,
+    ub_rows: &mut Vec<SparseRow>,
+) -> (HashMap<(String, String, usize), usize>, HashMap<(String, String), bool>) {
+    let t_len = model.t_len;
     let mut line_row_idx: HashMap<(String, String, usize), usize> = HashMap::new();
     let mut line_time_based: HashMap<(String, String), bool> = HashMap::new();
-    for (loc, line) in line_order {
-        let pairs = &line_to_pairs[&(loc.clone(), line.clone())];
-        let lk = (loc.clone(), line.clone());
-        let hours = *model.lookups.line_hours.get(&lk).unwrap_or(&0.0);
-        let max_cap = *model.lookups.line_capacity.get(&lk).unwrap_or(&0.0);
-        let use_time_based = hours > 0.0
-            && pairs.iter().all(|&p| {
-                let k = (
-                    model.all_pairs[p].location.clone(),
-                    model.all_pairs[p].sku.clone(),
-                );
-                model.lookups.sku_production_rate.contains_key(&k)
-            });
-
+    for ((loc, line), pairs) in &groups.lines {
+        let use_time_based = model.line_is_time_based(loc, line, pairs);
         line_time_based.insert((loc.clone(), line.clone()), use_time_based);
         for t in 0..t_len {
             let w = &model.weeks[t];
             line_row_idx.insert((loc.clone(), line.clone(), t), ub_rows.len());
-            if use_time_based {
-                let terms: Vec<(usize, f64)> = pairs
-                    .iter()
-                    .map(|&p| {
-                        let k = (
-                            model.all_pairs[p].location.clone(),
-                            model.all_pairs[p].sku.clone(),
-                        );
-                        let rate_info = &model.lookups.sku_production_rate[&k];
-                        let coeff = 1.0 / (rate_info.rate_per_hour * rate_info.yield_rate);
-                        (var_idx(p, t, SLOT_P, t_len), coeff)
-                    })
-                    .collect();
-                let rhs = *model
-                    .calendar
-                    .hours_t
-                    .get(&(loc.clone(), line.clone(), t))
-                    .unwrap_or(&hours);
-                ub_rows.push(SparseRow {
-                    terms,
-                    rhs,
-                    bottleneck_desc: Some(format!(
-                        "Line Time Capacity at {loc} ({line}) in Week {w}"
-                    )),
-                });
+            let row = if use_time_based {
+                SparseRow {
+                    terms: pairs
+                        .iter()
+                        .map(|&p| (var_idx(p, t, SLOT_P, t_len), model.hours_per_unit(p).unwrap_or(1.0)))
+                        .collect(),
+                    rhs: model.line_hours_at(loc, line, t),
+                    bottleneck_desc: Some(format!("Line Time Capacity at {loc} ({line}) in Week {w}")),
+                }
             } else {
-                let terms: Vec<(usize, f64)> = pairs
-                    .iter()
-                    .map(|&p| (var_idx(p, t, SLOT_P, t_len), 1.0))
-                    .collect();
-                let rhs = *model
-                    .calendar
-                    .line_cap_t
-                    .get(&(loc.clone(), line.clone(), t))
-                    .unwrap_or(&max_cap);
-                ub_rows.push(SparseRow {
-                    terms,
-                    rhs,
-                    bottleneck_desc: Some(format!(
-                        "Line Qty Capacity at {loc} ({line}) in Week {w}"
-                    )),
-                });
-            }
+                SparseRow {
+                    terms: pairs.iter().map(|&p| (var_idx(p, t, SLOT_P, t_len), 1.0)).collect(),
+                    rhs: model.line_cap_at(loc, line, t),
+                    bottleneck_desc: Some(format!("Line Qty Capacity at {loc} ({line}) in Week {w}")),
+                }
+            };
+            ub_rows.push(row);
         }
     }
+    (line_row_idx, line_time_based)
+}
 
-    // openSCM `location_capacity_groups`: the location row covers every producible pair of a
-    // location that has at least one pair without a line.
-    let mut loc_producible: HashMap<String, Vec<usize>> = HashMap::new();
-    for (p, pair) in model.all_pairs.iter().enumerate() {
-        if pair.can_produce {
-            loc_producible.entry(pair.location.clone()).or_default().push(p);
-        }
-    }
-    for loc in unassigned_order {
-        let pairs = &loc_producible[&loc];
-        let max_cap = *model.lookups.location_capacity.get(&loc).unwrap_or(&0.0);
+/// openSCM `location_capacity_groups`: the location row covers every producible pair of a
+/// location that has at least one pair without a line.
+fn push_location_capacity_rows(model: &LpModel, locations: &[String], ub_rows: &mut Vec<SparseRow>) {
+    let t_len = model.t_len;
+    for loc in locations {
+        let pairs: Vec<usize> = model
+            .all_pairs
+            .iter()
+            .enumerate()
+            .filter(|(_, pair)| pair.can_produce && &pair.location == loc)
+            .map(|(p, _)| p)
+            .collect();
         for t in 0..t_len {
             let w = &model.weeks[t];
-            let terms: Vec<(usize, f64)> = pairs
-                .iter()
-                .map(|&p| (var_idx(p, t, SLOT_P, t_len), 1.0))
-                .collect();
-            let rhs = *model
-                .calendar
-                .loc_cap_t
-                .get(&(loc.clone(), t))
-                .unwrap_or(&max_cap);
             ub_rows.push(SparseRow {
-                terms,
-                rhs,
+                terms: pairs.iter().map(|&p| (var_idx(p, t, SLOT_P, t_len), 1.0)).collect(),
+                rhs: model.loc_cap_at(loc, t),
                 bottleneck_desc: Some(format!("Location Capacity at {loc} in Week {w}")),
             });
         }
     }
+}
 
-    // Safety-stock floor: -I[t] - SS[t] <= -target_inv[t]
-    for p in 0..n {
+/// Safety-stock floor: `-I[t] - SS[t] <= -target_inv[t]`.
+fn push_safety_stock_rows(model: &LpModel, ub_rows: &mut Vec<SparseRow>) {
+    let t_len = model.t_len;
+    for p in 0..model.n {
         for t in 0..t_len {
             let target = model.target_inv[p][t];
             if target > 0.0 {
@@ -530,45 +525,47 @@ fn build_inequality_rows(
             }
         }
     }
+}
 
-    // Storage capacity
-    if !model.lookups.storage_capacity_map.is_empty() {
-        let mut loc_order: Vec<String> = Vec::new();
-        let mut loc_to_pairs: HashMap<String, Vec<usize>> = HashMap::new();
-        for (p, pair) in model.all_pairs.iter().enumerate() {
-            if !loc_to_pairs.contains_key(&pair.location) {
-                loc_order.push(pair.location.clone());
-            }
-            loc_to_pairs.entry(pair.location.clone()).or_default().push(p);
+/// Storage capacity: `sum(I * uom_coeff) <= max_storage_capacity` per location and week.
+fn push_storage_rows(model: &LpModel, ub_rows: &mut Vec<SparseRow>) {
+    if model.lookups.storage_capacity_map.is_empty() {
+        return;
+    }
+    let t_len = model.t_len;
+    let mut loc_order: Vec<String> = Vec::new();
+    let mut loc_to_pairs: HashMap<String, Vec<usize>> = HashMap::new();
+    for (p, pair) in model.all_pairs.iter().enumerate() {
+        if !loc_to_pairs.contains_key(&pair.location) {
+            loc_order.push(pair.location.clone());
         }
-        for loc in loc_order {
-            if let Some(&max_cap) = model.lookups.storage_capacity_map.get(&loc) {
-                let pairs = &loc_to_pairs[&loc];
-                for t in 0..t_len {
-                    let w = &model.weeks[t];
-                    let suom = model.lookups.storage_uom_map.get(&loc);
-                    let terms: Vec<(usize, f64)> = pairs
-                        .iter()
-                        .map(|&p| {
-                            let coeff = crate::lookups::storage_uom_coeff(
-                                &model.all_pairs[p].sku,
-                                suom,
-                                &model.lookups.uom_factors,
-                            );
-                            (var_idx(p, t, SLOT_I, t_len), coeff)
-                        })
-                        .collect();
-                    ub_rows.push(SparseRow {
-                        terms,
-                        rhs: max_cap,
-                        bottleneck_desc: Some(format!("Storage Capacity at {loc} in Week {w}")),
-                    });
-                }
-            }
+        loc_to_pairs.entry(pair.location.clone()).or_default().push(p);
+    }
+    for loc in loc_order {
+        let Some(&max_cap) = model.lookups.storage_capacity_map.get(&loc) else {
+            continue;
+        };
+        let pairs = &loc_to_pairs[&loc];
+        let suom = model.lookups.storage_uom_map.get(&loc);
+        let coeffs: Vec<f64> = pairs
+            .iter()
+            .map(|&p| {
+                crate::lookups::storage_uom_coeff(&model.all_pairs[p].sku, suom, &model.lookups.uom_factors)
+            })
+            .collect();
+        for t in 0..t_len {
+            let w = &model.weeks[t];
+            ub_rows.push(SparseRow {
+                terms: pairs
+                    .iter()
+                    .zip(&coeffs)
+                    .map(|(&p, &coeff)| (var_idx(p, t, SLOT_I, t_len), coeff))
+                    .collect(),
+                rhs: max_cap,
+                bottleneck_desc: Some(format!("Storage Capacity at {loc} in Week {w}")),
+            });
         }
     }
-
-    (ub_rows, line_row_idx, line_time_based)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -622,22 +619,11 @@ fn add_alt_line_vars(
         if line_row_idx.contains_key(&(loc_a.clone(), ln_a.clone(), 0)) {
             continue;
         }
-        let max_c = model
-            .lookups
-            .line_capacity
-            .get(&(loc_a.clone(), ln_a.clone()))
-            .copied()
-            .unwrap_or(0.0);
         for t in 0..t_len {
             line_row_idx.insert((loc_a.clone(), ln_a.clone(), t), ub_rows.len());
-            let rhs = *model
-                .calendar
-                .line_cap_t
-                .get(&(loc_a.clone(), ln_a.clone(), t))
-                .unwrap_or(&max_c);
             ub_rows.push(SparseRow {
                 terms: Vec::new(),
-                rhs,
+                rhs: model.line_cap_at(loc_a, ln_a, t),
                 bottleneck_desc: Some(format!(
                     "Line Qty Capacity at {loc_a} ({ln_a}) in Week {}",
                     model.weeks[t]

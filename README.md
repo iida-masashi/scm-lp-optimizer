@@ -97,8 +97,8 @@ flowchart LR
     A["<div style='color:#ffffff;'><b>入力データ (JSON / CSV)</b><br/>・マスタ (拠点/品目/BOM/輸送/設備)<br/>・初期在庫 / 確定入荷予定<br/>・週次販売需要 (facts)</div>"]:::io
     B["<div style='color:#ffffff;'><b>1. 前処理・グラフ構築 (graph.rs)</b><br/>・週次カレンダー検証 (7日等間隔)<br/>・BOM/輸送網のトポロジカルソート<br/>・下流需要のリードタイム考慮伝播<br/>・動的安全性在庫ターゲット算出</div>"]:::step
     C["<div style='color:#ffffff;'><b>2. LPモデル構築 (lp_model/)</b><br/>・決定変数 (P, R, TR, I, U, E, SS, D)<br/>・目的関数 (コスト最小化 / 利益最大化)<br/>・等式制約 (在庫収支・輸送合計)<br/>・不等式制約 (設備/保管/調達能力)</div>"]:::step
-    D["<div style='color:#ffffff;'><b>3. ソルバー (solver_clarabel.rs / milp.rs)</b><br/>・CSC疎行列への直接コンパイル<br/>・Clarabel 主双対内点法による求解<br/>・主解 (最適フロー) の抽出<br/>・双対解 (Shadow Price) の抽出</div>"]:::solver
-    E["<div style='color:#ffffff;'><b>4. ポスト処理 (postprocess.rs)</b><br/>・Step 1: MOQ / ロットサイズ丸め<br/>・Step 2: 利益順のライン能力クリップ<br/>・Step 3: 上流供給連動クリップ (PMU-9b)<br/>・Step 4: 過剰在庫クリップ (L-10)</div>"]:::step
+    D["<div style='color:#ffffff;'><b>3. ソルバー (solver_clarabel.rs / milp.rs、lib.rs の SolverBackend で切替)</b><br/>・CSC疎行列への直接コンパイル<br/>・Clarabel 主双対内点法による求解<br/>・主解 (最適フロー) の抽出<br/>・双対解 (Shadow Price) の抽出</div>"]:::solver
+    E["<div style='color:#ffffff;'><b>4. ポスト処理 (postprocess/)</b><br/>・Step 1: MOQ / ロットサイズ丸め<br/>・Step 2: 利益順のライン能力クリップ<br/>・Step 3: 上流供給連動クリップ (PMU-9b)<br/>・Step 4: 過剰在庫クリップ (L-10)</div>"]:::step
     F["<div style='color:#ffffff;'><b>出力データ (JSON)</b><br/>・更新後計画 (facts)<br/>・初期計画からの変更差分 (edits)<br/>・ボトルネック潜在価格 (bottlenecks)</div>"]:::io
 
     A --> B
@@ -211,6 +211,8 @@ CLI の `--objective` は入力 JSON の `config.profit_maximization` より優�
 | 繰越ペナルティ `backlog_penalty_per_week` | `config` | 使う | 使う（金額ではない） | 50 |
 | 終端在庫比率 `terminal_inventory_value_ratio` | `config` | 使う | 評価額がない品目だけ | 0.95 |
 
+期末在庫の評価額（$\kappa v$ または `terminal_inventory_value`）は、最終週の安全在庫目標までの在庫にだけ付きます。目標を超える在庫や、安全在庫を設定していない品目の期末在庫には付きません（`legacy_openscm_parity: true` なら openSCM と同じく期末在庫全量に付きます）。
+
 `variable_cost` は、`cost` と同じく子部品費を含む1単位あたりの金額です。`variable_manufacturing_cost` は別に加算するので、その分を `variable_cost` に含めないでください。BOM の親子では `variable_cost` を揃えてください。
 
 利益最大化で出る警告（`warnings[]`）:
@@ -247,14 +249,14 @@ CLI の `--objective` は入力 JSON の `config.profit_maximization` より優�
 
 ## 6. 実務制約を満たす4段階ポスト処理 (Post-Processing Pipeline)
 
-連続解をロット単位の計画にするため、[`src/postprocess.rs`](src/postprocess.rs) で次の4段階を順に実行します（`solver = "milp"` では丸めは実質的に何も変えません）。確定セルはどの段階でも確定数量のままです。
+連続解をロット単位の計画にするため、[`src/postprocess/`](src/postprocess/mod.rs) で次の4段階を順に実行します（`solver = "milp"` では丸めは実質的に何も変えません）。確定セルはどの段階でも確定数量のままです。
 
 | ステップ | 処理 | 内容 |
 | :--- | :--- | :--- |
-| 1 | ロット丸め | 生産・輸送・調達を、最小数量（`min_*_qty`）と刻みロット（`*_lot_size`）に合わせて切り上げます。 |
-| 2 | 能力クリップ | 切り上げで能力を超えた場合、単位利益（`price - cost`。利益最大化では `price - variable_selling_cost - cost`）の高い品目から能力を割り当てます。 |
-| 3 | 供給連動クリップ (PMU-9b) | 上流が出荷できる量を超える下流の補充を削り、不足が残れば上流を消費する親の生産を削ります。 |
-| 4 | 過剰在庫クリップ (L-10) | 期末在庫が安全在庫目標 × `excess_inventory_buffer_ratio` を超える場合、欠品しない範囲で生産を減らします。 |
+| 1 | ロット丸め（`rounding.rs`） | 生産・輸送・調達を、最小数量（`min_*_qty`）と刻みロット（`*_lot_size`）に合わせて切り上げます。 |
+| 2 | 能力クリップ（`capacity_clip.rs`） | 切り上げで能力を超えた場合、単位利益（`price - cost`。利益最大化では `price - variable_selling_cost - cost`）の高い品目から能力を割り当てます。 |
+| 3 | 供給連動クリップ (PMU-9b、`transport_clip.rs`) | 上流が出荷できる量を超える下流の補充を削り、不足が残れば上流を消費する親の生産を削ります。 |
+| 4 | 過剰在庫クリップ (L-10、`excess_clip.rs`) | 期末在庫が安全在庫目標 × `excess_inventory_buffer_ratio`（既定 1.2）を超える場合、欠品しない範囲で生産を減らします。 |
 
 ---
 
@@ -316,11 +318,11 @@ CLI の `--objective` は入力 JSON の `config.profit_maximization` より優�
 | `PLANT-A` | `FG-1` | `2026-01-05` | 0 | 130 | 0 | 0 | 0 |
 | `PLANT-A` | `FG-1` | `2026-01-12` | 0 | 140 | 0 | 0 | 0 |
 | `PLANT-A` | `FG-1` | `2026-01-19` | 0 | 110 | 0 | 0 | 0 |
-| `PLANT-A` | `FG-1` | `2026-01-26` | 0 | 10 | 0 | 0 | 10 |
+| `PLANT-A` | `FG-1` | `2026-01-26` | 0 | 0 | 0 | 0 | 0 |
 | `PLANT-A` | `RAW-1` | `2026-01-05` | 0 | 0 | 0 | 160 | 0 |
 | `PLANT-A` | `RAW-1` | `2026-01-12` | 0 | 0 | 0 | 280 | 0 |
 | `PLANT-A` | `RAW-1` | `2026-01-19` | 0 | 0 | 0 | 220 | 0 |
-| `PLANT-A` | `RAW-1` | `2026-01-26` | 0 | 0 | 0 | 20 | 0 |
+| `PLANT-A` | `RAW-1` | `2026-01-26` | 0 | 0 | 0 | 0 | 0 |
 
 欠品・安全在庫割れ・能力ボトルネックはありません。このサンプルは利益が十分にあるため、`--objective cost` と `--objective profit` で同じ計画になります。
 
@@ -345,7 +347,8 @@ CLI の `--objective` は入力 JSON の `config.profit_maximization` より優�
 ### 9.1 前提条件
 * **Rust ツールチェーン**: Rust 1.85 以上（`rustup` 経由でのインストールを推奨）
 * **HiGHS バックエンド用（既定ビルド）**: CMake、C++ コンパイラ（Windows は MinGW / WinLibs、Linux は `build-essential`）、libclang（`LIBCLANG_PATH`）。Windows(gnu) では実行時に `libstdc++-6.dll` / `libgcc_s_seh-1.dll` / `libwinpthread-1.dll` を実行ファイルと同じフォルダに置いてください。不要なら `--no-default-features`。
-* Windows(gnu) で `highs-sys` のリンクが `cannot find crt2.o` で失敗する場合は、rustup 同梱の self-contained MinGW が先に使われています。WinLibs の `mingw64in` を PATH の先頭に置いてください。
+  * Windows(gnu) で `highs-sys` のビルドが `'stdint.h' file not found` で止まる場合は、MinGW のヘッダを libclang に渡します: `BINDGEN_EXTRA_CLANG_ARGS="--target=x86_64-w64-mingw32 -I<MinGW>/x86_64-w64-mingw32/include"`。
+* Windows(gnu) で `highs-sys` のリンクが `cannot find crt2.o` で失敗する場合は、rustup 同梱の self-contained MinGW が先に使われています。WinLibs の `mingw64\bin` を PATH の先頭に置いてください。
 * **Python 3.9 以上**（任意：CSV テンプレートから JSON への変換スクリプト [`templates/csv_to_json.py`](templates/csv_to_json.py) を使用する場合のみ。外部パッケージ不要）
 
 ### 9.2 ビルドと自動テストの実行
@@ -362,7 +365,7 @@ cargo build --release --bins --no-default-features
 cargo test --no-default-features
 ```
 
-openSCM との数値パリティ固定テストは `tests/parity_test.rs`（`tests/parity/*.json`）です。フィクスチャは openSCM の venv で `tests/parity/gen_parity.py` を実行すると再生成できます。
+openSCM との数値パリティ固定テストは `tests/parity_test.rs`（`tests/parity/*.json`）です。フィクスチャは openSCM の venv で `tests/parity/gen_parity.py` を実行すると再生成できます。パリティテストは `legacy_openscm_parity: true`（openSCM 互換モード）で実行します。`tests/scm_fixes_test.rs` は、互換モードでない既定の挙動（輸送フローの経路配分、解の誤差の扱い、期末在庫評価の上限）の回帰テストです。
 
 ビルド完了後、`target/release/` 配下に以下の2つの実行ファイルが生成されます：
 * `scm-lp-cli`（Windows では `scm-lp-cli.exe`）
@@ -504,24 +507,33 @@ scm-lp-optimizer/
 ├── Dockerfile                         # Google Cloud Run 用マルチステージ Dockerfile
 ├── README.md                          # 本ドキュメント
 ├── src/
-│   ├── lib.rs                         # ライブラリエントリポイント (run_optimization)
+│   ├── lib.rs                         # ライブラリエントリポイント (run_optimization・SolverBackend 切替・確定セル緩和の再求解)
 │   ├── schema.rs                      # 入出力 JSON データモデル (Serde 構造体・デフォルト値)
 │   ├── lookups.rs                     # マスタ辞書構築・ロット丸め・能力カレンダー展開
 │   ├── graph.rs                       # トポロジカル順序・需要伝播・安全在庫目標・入荷バケット化
 │   ├── lp_model/                      # LPモデル構築・目的関数・等式/不等式制約の定式化
-│   │   ├── mod.rs                     # 共通型・定数・ユーティリティ・再エクスポート
+│   │   ├── mod.rs                     # 共通型・定数・LpModel ヘルパー（引当週 drawn_weeks、BOM/輸送の引当、能力カレンダー参照）
 │   │   ├── cost.rs                    # 付加価値コスト・ペアコスト・利益警告・供給単位コスト計算
 │   │   ├── builder.rs                 # バックエンド非依存 LP モデル構築 (build_lp_model)
 │   │   └── formulator.rs              # 疎行列 LP 定式化・確定セル緩和 (formulate_lp / apply_relax_firm)
-│   ├── solver_clarabel.rs             # Clarabel CSC疎行列変換・求解・双対変数抽出
-│   ├── milp.rs                        # HiGHS バックエンド（MILP のロット Z / セットアップ Y、単体法 LP）
-│   ├── postprocess.rs                 # ロット丸め後の能力/供給/過剰在庫クリッピング・結果書き戻し
-│   ├── analytics.rs                   # ライン別週次稼働率・輸送・発注・欠品・SKU別PSI明細集計
-│   ├── qa.rs                          # 自然言語Q&A・欠品/ボトルネックの決定論的因果トレース & Gemini連携
+│   ├── solver_clarabel.rs             # Clarabel CSC疎行列変換・求解・双対変数抽出（SolveResult 定義）
+│   ├── milp.rs                        # HiGHS バックエンド（MILP のロット Z / セットアップ Y、単体法 LP: solve_highs）
+│   ├── report.rs                      # 解の警告（確定セル未達・内訳非保存）と代替ライン使用量 (alt_line_usage)
+│   ├── postprocess/                   # LP解 → 整数計画への後処理パイプライン
+│   │   ├── mod.rs                     # パイプライン (extract_postprocess_output)・facts への書き戻し
+│   │   ├── rounding.rs                # ロット丸め・確定セル復元・輸送量の初期化
+│   │   ├── capacity_clip.rs           # ライン/拠点能力クリップ（数量・時間モード共通、代替ライン溢れ）
+│   │   ├── transport_clip.rs          # 上流供給連動クリップ (PMU-9b)
+│   │   └── excess_clip.rs             # 過剰在庫クリップ (L-10)
+│   ├── analytics/                     # 計画分析
+│   │   ├── mod.rs                     # ライン別週次稼働率・輸送フロー・SKU別PSI明細
+│   │   └── diagnosis.rs               # 欠品・安全在庫割れの上流因果トレースと What-If アクション
+│   ├── qa.rs                          # 自然言語Q&A（質問意図・対象の判定、節ごとの Markdown 生成）& Gemini連携
 │   ├── ui.html                        # 単一バイナリ組み込み 4画面 Web コンソール UI
 │   └── bin/
 │       ├── cli.rs                     # CLI バイナリ (scm-lp-cli)
-│       └── server.rs                  # HTTP REST & Web UI サーバーバイナリ (scm-lp-server)
+│       ├── server.rs                  # HTTP REST & Web UI サーバーバイナリ (scm-lp-server)
+│       └── examples.json              # GET /examples で返す画面用サンプルシナリオ
 ├── docs/
 │   ├── images/
 │   │   └── dashboard_overview.png     # Web コンソール画面スクリーンショット
@@ -540,7 +552,8 @@ scm-lp-optimizer/
     ├── openscm_sync_*_test.rs         # openSCM 同期機能（目的関数・代替ライン・確定セル・MILP・BOM期間 等）
     ├── milp_solver_test.rs            # MILP ソルバーの停止・時間制限
     ├── profit_objective_test.rs       # 利益最大化モード
-    ├── parity_test.rs                 # openSCM との数値パリティ（7シナリオ）
+    ├── parity_test.rs                 # openSCM との数値パリティ（7シナリオ、互換モード）
+    ├── scm_fixes_test.rs              # SCM/MRP 修正（輸送フロー配分・誤差の丸め・期末在庫評価）の回帰テスト
     └── parity/                        # パリティ用フィクスチャと生成スクリプト gen_parity.py
 ```
 

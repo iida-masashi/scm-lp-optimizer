@@ -16,7 +16,8 @@
     "dynamic_sourcing": false,
     "solver": "lp",
     "milp_time_limit_secs": 60.0,
-    "milp_relative_gap": 0.005
+    "milp_relative_gap": 0.005,
+    "legacy_openscm_parity": false
   },
   "facts": [
     {

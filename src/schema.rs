@@ -63,6 +63,11 @@ pub struct SolverConfig {
     /// MILP relative MIP gap (HiGHS `mip_rel_gap`).
     #[serde(default = "default_milp_gap")]
     pub milp_relative_gap: f64,
+    /// Reproduce openSCM exactly (numeric parity), including behaviour this crate otherwise fixes:
+    /// terminal inventory valued without a cap, and LP values down to 1e-7 treated as real
+    /// quantities when rounding to lots. Default `false`.
+    #[serde(default)]
+    pub legacy_openscm_parity: bool,
 }
 
 fn default_milp_time_limit() -> f64 { 60.0 }
@@ -100,6 +105,7 @@ impl Default for SolverConfig {
             solver: default_solver(),
             milp_time_limit_secs: default_milp_time_limit(),
             milp_relative_gap: default_milp_gap(),
+            legacy_openscm_parity: false,
         }
     }
 }
