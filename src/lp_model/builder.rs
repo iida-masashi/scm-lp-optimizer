@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::NaiveDate;
@@ -21,6 +22,7 @@ use super::discrete::{self, DiscreteWeeks};
 use super::demand;
 use super::freeze;
 use super::logistics;
+use super::options::{self, ItemOptions};
 use super::periods;
 use super::soft::{self, SoftLimits};
 use super::shelf_life;
@@ -31,6 +33,9 @@ use super::{
     compute_projected_lot_expiries, route_unit_cost, AltLineEdge, EdgeRoute, LpModel,
     PairNode,
 };
+
+/// Supplier -> `(destination, lead time, share)`.
+type TransportConsumers = HashMap<usize, Vec<(usize, i64, f64)>>;
 
 struct TransportGraph {
     consumers: HashMap<usize, Vec<(usize, i64, f64)>>,
@@ -70,6 +75,8 @@ pub fn build_lp_model(req: &OptimizeRequestPayload) -> Result<Option<LpModel>, O
 
     let Pairs { all: all_pairs, index: pair_idx_map, ghosts: ghost_pairs, warnings } =
         build_pairs_and_ghosts(&lookups, &facts_pairs);
+    let options = options::resolve(req, &all_pairs, &pair_idx_map);
+    drop_disabled_constraints(&mut lookups, &req.config, &pair_idx_map, &options);
 
     let n = all_pairs.len();
     if n == 0 {
@@ -80,7 +87,7 @@ pub fn build_lp_model(req: &OptimizeRequestPayload) -> Result<Option<LpModel>, O
     if !discrete::is_milp(req) {
         bom_fixed.clear();
     }
-    let tr = build_transport_graph(&lookups, &pair_idx_map, &req.config, &sourcing::soft_destinations(req));
+    let tr = build_transport_graph(&lookups, &pair_idx_map, &req.config, &options, &sourcing::soft_destinations(req));
     if !req.config.legacy_openscm_parity {
         lookups.shipping_lot_map = tr.chosen_lots;
     }
@@ -95,7 +102,8 @@ pub fn build_lp_model(req: &OptimizeRequestPayload) -> Result<Option<LpModel>, O
         windows: bom_win_map,
         weeks: weeks.clone(),
     };
-    let served = served_demand(&demand, &substitution, &bom_consumers, &tr.consumers, &bom_windows);
+    let closed_dsts: HashSet<usize> = lookups.manual_dsts.iter().filter_map(|key| pair_idx_map.get(key).copied()).collect();
+    let served = served_demand(&demand, &substitution, &bom_consumers, &open_consumers(&tr.consumers, &closed_dsts), &bom_windows);
 
     let target_inv = build_target_inventory(
         &all_pairs,
@@ -124,7 +132,7 @@ pub fn build_lp_model(req: &OptimizeRequestPayload) -> Result<Option<LpModel>, O
     );
     let alt_line_edges = build_alt_line_edges(&all_pairs, &lookups, &req.config);
 
-    let backorder_pairs = (0..n).filter(|&p| req.backorder_skus.contains(&all_pairs[p].sku)).collect();
+    let backorder_pairs = (0..n).filter(|&p| options[p].backorder).collect();
     let fixed_order_cost = fixed_order_costs(req, &pair_idx_map);
 
     let mut model = LpModel {
@@ -141,6 +149,8 @@ pub fn build_lp_model(req: &OptimizeRequestPayload) -> Result<Option<LpModel>, O
         calendar,
         production_capacity_on: on.production_capacity,
         backorder_pairs,
+        options,
+        closed_dsts,
         limits: Limits::default(),
         soft: SoftLimits::default(),
         demand_model: Default::default(),
@@ -184,12 +194,13 @@ pub fn build_lp_model(req: &OptimizeRequestPayload) -> Result<Option<LpModel>, O
         legacy: req.config.legacy_openscm_parity,
         warnings,
     };
-    apply_settings(&mut model, req)?;
+    apply_settings(&mut model, req, &served.by_target)?;
     Ok(Some(model))
 }
 
 fn validate(req: &OptimizeRequestPayload) -> Result<(), OptimizerError> {
     validate_costs(req)?;
+    options::validate(req)?;
     limits::validate(req)?;
     soft::validate(req)?;
     discrete::validate(req)?;
@@ -203,7 +214,7 @@ fn validate(req: &OptimizeRequestPayload) -> Result<(), OptimizerError> {
     freeze::validate(req)
 }
 
-/// The masters as the plan uses them: with the costs of the objective and without disabled constraints.
+/// The masters with the costs of the objective.
 fn read_masters(req: &OptimizeRequestPayload) -> MasterLookups {
     let mut lookups = build_master_lookups(req);
     if req.config.profit_maximization {
@@ -213,9 +224,17 @@ fn read_masters(req: &OptimizeRequestPayload) -> MasterLookups {
     } else {
         apply_shortage_penalties(&mut lookups);
     }
-    drop_disabled_constraints(&mut lookups, &req.config.constraints);
     apply_init_lot_fallback(&mut lookups, &req.init_lots);
     lookups
+}
+
+/// The consumers without the destinations that nothing is planned for.
+fn open_consumers<'a>(consumers: &'a TransportConsumers, closed: &HashSet<usize>) -> Cow<'a, TransportConsumers> {
+    if closed.is_empty() {
+        return Cow::Borrowed(consumers);
+    }
+    let open = |edges: &Vec<(usize, i64, f64)>| edges.iter().filter(|e| !closed.contains(&e.0)).copied().collect();
+    Cow::Owned(consumers.iter().map(|(&src, edges)| (src, open(edges))).collect())
 }
 
 /// Demand per pair and week, with what the pairs further down need.
@@ -253,8 +272,9 @@ fn fixed_order_costs(req: &OptimizeRequestPayload, pair_idx_map: &HashMap<(Strin
     rows.collect()
 }
 
-/// Resolve the settings that need the assembled model. Later ones build on earlier ones.
-fn apply_settings(model: &mut LpModel, req: &OptimizeRequestPayload) -> Result<(), OptimizerError> {
+/// Resolve the settings that need the assembled model. Later ones build on earlier ones. `need`: see
+/// [`ServedDemand::by_target`].
+fn apply_settings(model: &mut LpModel, req: &OptimizeRequestPayload, need: &[Vec<f64>]) -> Result<(), OptimizerError> {
     carryover::apply(model, req)?;
     periods::apply(model, req);
     freeze::apply(model, req);
@@ -268,7 +288,7 @@ fn apply_settings(model: &mut LpModel, req: &OptimizeRequestPayload) -> Result<(
     freeze::set_need(model);
     logistics::apply(model, req);
     limits::apply(model, req)?;
-    soft::apply(model, req);
+    soft::apply(model, req, need);
     demand::apply(model, req);
     sourcing::apply(model, req);
     tiers::apply(model, req);
@@ -363,7 +383,7 @@ fn build_pairs_and_ghosts(
 
     // Ghost suppliers: pairs that feed a facts pair via transport/BOM but have no facts rows.
     let mut ghost_needed: BTreeSet<(String, String)> = BTreeSet::new();
-    for r in &lookups.transport_list {
+    for r in lookups.transport_list.iter().filter(|r| lookups.in_plan(r)) {
         if facts_pairs.contains(&(r.to_location.clone(), r.sku.clone())) {
             ghost_needed.insert((r.from_location.clone(), r.sku.clone()));
         }
@@ -483,11 +503,11 @@ fn first_choice(lookups: &MasterLookups, entries: &[QuotaEntry]) -> usize {
 fn share_routes(
     lookups: &MasterLookups,
     pair_idx_map: &HashMap<(String, String), usize>,
-    cfg: &SolverConfig,
+    options: &[ItemOptions],
     soft_quota: &HashSet<(String, String)>,
 ) -> RouteShares {
     let mut quota_groups: HashMap<(String, String), Vec<QuotaEntry>> = HashMap::new();
-    for (r_idx, r) in lookups.transport_list.iter().enumerate() {
+    for (r_idx, r) in lookups.transport_list.iter().enumerate().filter(|(_, r)| lookups.in_plan(r)) {
         let dst_key = (r.to_location.clone(), r.sku.clone());
         quota_groups
             .entry(dst_key)
@@ -495,7 +515,7 @@ fn share_routes(
             .push((r_idx, r.quota_pct));
     }
 
-    let mut route_multiplier: Vec<f64> = vec![1.0; lookups.transport_list.len()];
+    let mut route_multiplier: Vec<f64> = vec![0.0; lookups.transport_list.len()];
     let mut has_quota_split = false;
     let mut dynamic_dsts: HashSet<(String, String)> = HashSet::new();
     let mut quota_dsts: HashSet<usize> = HashSet::new();
@@ -511,7 +531,8 @@ fn share_routes(
             has_quota_split = true;
             quota_dsts.extend(pair_idx_map.get(dst_key));
         } else {
-            if (cfg.dynamic_sourcing || soft) && entries.len() >= 2 {
+            let dynamic = pair_idx_map.get(dst_key).is_some_and(|&p| options[p].dynamic_sourcing);
+            if (dynamic || soft) && entries.len() >= 2 {
                 dynamic_dsts.insert(dst_key.clone());
             }
             let winner_idx = first_choice(lookups, entries);
@@ -528,9 +549,10 @@ fn build_transport_graph(
     lookups: &MasterLookups,
     pair_idx_map: &HashMap<(String, String), usize>,
     cfg: &SolverConfig,
+    options: &[ItemOptions],
     soft_quota: &HashSet<(String, String)>,
 ) -> TransportGraph {
-    let shares = share_routes(lookups, pair_idx_map, cfg, soft_quota);
+    let shares = share_routes(lookups, pair_idx_map, options, soft_quota);
     let mut consumers: HashMap<usize, Vec<(usize, i64, f64)>> = HashMap::new();
     let mut edges: Vec<(usize, usize, i64, f64)> = Vec::new();
     let mut edge_routes: Vec<EdgeRoute> = Vec::new();
@@ -546,7 +568,7 @@ fn build_transport_graph(
             if mult > 0.0 {
                 *replen_cost_by_dst.entry(dst_p).or_insert(0.0) += mult * cost;
             }
-            let is_dynamic = shares.dynamic_dsts.contains(&dst);
+            let is_dynamic = shares.dynamic_dsts.contains(&dst) && lookups.in_plan(r);
             if is_dynamic || mult > 0.0 {
                 edges.push((src_p, dst_p, trans_lt, cost));
                 edge_routes.push(EdgeRoute { route: r_idx, mult, lots: route_lots(r) });

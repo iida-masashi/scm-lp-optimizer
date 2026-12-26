@@ -191,7 +191,7 @@ pub fn profit_warnings(model: &LpModel, cfg: &SolverConfig) -> Vec<ModelWarning>
 }
 
 /// Destinations that are supplied by the fastest route although another one is cheaper, counting what the
-/// goods cost at the source. The LP only compares routes with `config.dynamic_sourcing`.
+/// goods cost at the source. The LP only compares routes under dynamic sourcing.
 pub fn cheaper_source_warnings(model: &LpModel, cfg: &SolverConfig) -> Vec<ModelWarning> {
     if model.legacy {
         return Vec::new();
@@ -202,7 +202,7 @@ pub fn cheaper_source_warnings(model: &LpModel, cfg: &SolverConfig) -> Vec<Model
     let routes = model.lookups.routes_by_destination();
     let mut out = Vec::new();
     for (e, &(src, dst, lt, cost)) in model.transport_edges.iter().enumerate() {
-        if dynamic.contains(&dst) || model.quota_dsts.contains(&dst) {
+        if dynamic.contains(&dst) || model.quota_dsts.contains(&dst) || model.closed_dsts.contains(&dst) {
             continue;
         }
         let used = cost + supply[src];
@@ -211,7 +211,7 @@ pub fn cheaper_source_warnings(model: &LpModel, cfg: &SolverConfig) -> Vec<Model
             .get(&(node.location.as_str(), node.sku.as_str()))
             .into_iter()
             .flatten()
-            .filter(|(i, _)| *i != model.edge_routes[e].route)
+            .filter(|(i, r)| *i != model.edge_routes[e].route && model.lookups.in_plan(r))
             .filter_map(|(_, r)| {
                 let p = *model.pair_idx_map.get(&(r.from_location.clone(), r.sku.clone()))?;
                 let from = &model.all_pairs[p];
@@ -227,7 +227,7 @@ pub fn cheaper_source_warnings(model: &LpModel, cfg: &SolverConfig) -> Vec<Model
                 sku: Some(node.sku.clone()),
                 week: None,
                 message: format!(
-                    "リードタイムが最も短い {} からの経路（{lt}週、1個 {used:.2}）だけを使っています。{} からの経路（{}週、1個 {other:.2}）の方が安く済みます。費用で選ぶには config.dynamic_sourcing を true にしてください。",
+                    "リードタイムが最も短い {} からの経路（{lt}週、1個 {used:.2}）だけを使っています。{} からの経路（{}週、1個 {other:.2}）の方が安く済みます。費用で選ぶには、config.dynamic_sourcing を true にするか、この品目の sourcing_mode を dynamic にしてください。",
                     model.all_pairs[src].location,
                     r.from_location,
                     r.transport_lt.unwrap_or(0),

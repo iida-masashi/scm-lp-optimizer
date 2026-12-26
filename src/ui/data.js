@@ -1,7 +1,7 @@
 // =========================================================================
 // SCREEN 4: マスタ・トランザクション入力
 // =========================================================================
-// [key, type, flag] type: s=text n=number i=integer b=boolean / flag: r=required p=profit only
+// [key, type, flag] type: s=text n=number i=integer b=boolean, or the list of choices / flag: r=required p=profit only
 const DATA_TABLES = [
   { key: 'item_locations', group: 'マスタ', label: '拠点×品目', cols: [
     ['location','s','r'], ['sku','s','r'], ['can_procure','b'], ['production_lt','i'], ['safety_lt_weeks','i'],
@@ -13,10 +13,13 @@ const DATA_TABLES = [
     ['terminal_inventory_value','n','p'], ['setup_cost','n'], ['setup_time_hours','n'],
     ['min_remaining_shelf_life_weeks','i'], ['backlog_penalty_per_week','n'], ['max_delay_weeks','i'],
     ['goods_receipt_days','n'], ['goods_issue_days','n'],
-    ['shelf_life_weeks','i'], ['expired_stock_penalty','n']] },
+    ['shelf_life_weeks','i'], ['expired_stock_penalty','n'],
+    ['sourcing_mode',['fixed','dynamic']], ['expired_stock',['dispose','continue']], ['lot_sizing',['enforce','ignore']],
+    ['safety_stock_basis',['quantity','ratio']], ['demand_policy',['lost','backorder']], ['prebuild_max_weeks','i']] },
   { key: 'locations', group: 'マスタ', label: '拠点', cols: [
     ['location','s','r'], ['holding_cost','n'], ['holding_cost_rate','n'], ['max_storage_capacity','n'], ['storage_overflow_cost','n'], ['max_storage_overflow','n'],
-    ['allocation_priority','i'], ['storage_capacity_uom','s'], ['inbound_handling_cost','n'], ['outbound_handling_cost','n']] },
+    ['allocation_priority','i'], ['storage_capacity_uom','s'], ['inbound_handling_cost','n'], ['outbound_handling_cost','n'],
+    ['holding_cost_basis',['ending','average']]] },
   { key: 'lines', group: 'マスタ', label: '製造ライン', cols: [
     ['location','s','r'], ['line_id','s','r'], ['max_capacity','n','r'], ['available_hours_per_week','n'],
     ['overtime_cost','n'], ['max_overtime','n'], ['min_usage','n'], ['min_usage_penalty','n'], ['setup_carryover','b'], ['setup_item','s']] },
@@ -25,9 +28,10 @@ const DATA_TABLES = [
     ['rate_per_hour','n'], ['yield_rate','n'], ['scrap_rate','n'], ['valid_from','s'], ['valid_to','s']] },
   { key: 'transport_routes', group: 'マスタ', label: '輸送ルート', cols: [
     ['from_location','s','r'], ['to_location','s','r'], ['sku','s','r'], ['transport_lt','i'],
-    ['transport_cost_per_unit','n'], ['min_shipping_qty','i'], ['shipping_lot_size','i'], ['max_shipping_qty','i'], ['quota_pct','n']] },
+    ['transport_cost_per_unit','n'], ['min_shipping_qty','i'], ['shipping_lot_size','i'], ['max_shipping_qty','i'], ['quota_pct','n'],
+    ['lot_sizing',['enforce','ignore']], ['usage',['auto','manual']]] },
   { key: 'line_eligibility', group: 'マスタ', label: '代替ライン', cols: [
-    ['location','s','r'], ['sku','s','r'], ['line_id','s','r'], ['efficiency_rate','n']] },
+    ['location','s','r'], ['sku','s','r'], ['line_id','s','r'], ['efficiency_rate','n'], ['usage',['auto','manual']]] },
   { key: 'uom_factors', group: 'マスタ', label: '単位換算', cols: [
     ['sku','s','r'], ['uom','s','r'], ['factor','n','r']] },
   { key: 'demand_classes', group: 'マスタ', label: '需要区分', cols: [
@@ -107,6 +111,7 @@ function parseCell(type, text) {
   const v = text.trim();
   if (v === '') return undefined;
   if (type === 's') return v;
+  if (Array.isArray(type)) return type.includes(v.toLowerCase()) ? v.toLowerCase() : null;
   if (type === 'b') {
     if (['true','1','yes'].includes(v.toLowerCase())) return true;
     if (['false','0','no'].includes(v.toLowerCase())) return false;
@@ -197,6 +202,12 @@ function renderDataGrid() {
       if (type === 'b') {
         const sel = x => (v === x ? ' selected' : '');
         return `<td><select onchange="editDataCell(${i}, '${key}', this)"><option value=""></option><option value="true"${sel(true)}>true</option><option value="false"${sel(false)}>false</option></select></td>`;
+      }
+      if (Array.isArray(type)) {
+        // A value from a JSON file that is not a choice stays visible.
+        const all = v && !type.includes(v) ? type.concat(v) : type;
+        const options = all.map(x => `<option value="${attrEscape(x)}"${v === x ? ' selected' : ''}>${attrEscape(x)}</option>`).join('');
+        return `<td><select onchange="editDataCell(${i}, '${key}', this)"><option value=""></option>${options}</select></td>`;
       }
       return `<td><input type="text" value="${attrEscape(v)}" onchange="editDataCell(${i}, '${key}', this)" /></td>`;
     }).join('');

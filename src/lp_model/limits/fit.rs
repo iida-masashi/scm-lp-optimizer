@@ -165,7 +165,7 @@ fn firm_order(m: &LpModel, p: usize, te: usize) -> f64 {
 }
 
 /// Receipts of week `t` that are already decided.
-fn firm_receipts(m: &LpModel, p: usize, t: usize) -> f64 {
+pub(in crate::lp_model) fn firm_receipts(m: &LpModel, p: usize, t: usize) -> f64 {
     let mut firm = m.fixed_receipts(p, t);
     if m.protected_p.contains(&(p, t)) {
         firm += firm_production(m, p, t);

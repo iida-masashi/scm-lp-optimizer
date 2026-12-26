@@ -79,7 +79,7 @@ $$\min \sum_{p=0}^{N-1} \sum_{t=0}^{T-1} \left( c^P_{p, t} P_{p, t} + c^R_{p, t}
 - **品切れペナルティ $c^U_{p, t}$**:
   - コスト最小化（`profit_maximization = false`、既定）: $\max(\text{price}_p, w_{\text{short}})$（ただし $w_{\text{short}}$ は `config.shortage_penalty`、デフォルト `1000.0`）。`item_locations.shortage_penalty` があれば、その値に置き換えます。
   - 利益最大化モード（`profit_maximization = true`）: 週別の純単価 $\max(0,\ \text{price}_{p,t} - s_p)$。$\text{price}_{p,t}$ は `facts.unit_price`、なければ `item_locations.price`、$s_p$ は `variable_selling_cost`。単価がなければ $w_{\text{short}}$。安全在庫割れペナルティの上限には `item_locations.price` による品目単位の値を使います。
-  - **バックオーダー品目 (`backorder_skus`)**: 繰り越し1週間あたり `config.backlog_penalty_per_week`（デフォルト `50.0`）が加算され、さらにホライズン最終週 $t = T-1$ の未解消バックオーダーには `shortage_cost` が課されます。
+  - **バックオーダー品目 (`backorder_skus`、拠点×品目ごとには `demand_policy`)**: 繰り越し1週間あたり `config.backlog_penalty_per_week`（デフォルト `50.0`）が加算され、さらにホライズン最終週 $t = T-1$ の未解消バックオーダーには `shortage_cost` が課されます。
 - **安全在庫割れペナルティ $c^{SS}_{p, t}$**: `config.ss_violation_penalty`（デフォルト `100.0`）。
 
 ---
@@ -150,6 +150,7 @@ $$I_{p, t} - I_{p, t-1} - P_{p, t} - R_{p, t} - E_{p, t - LT^{\text{proc}}_p} - 
 - **最低稼働** $M_{\text{line},t}$: $\text{使用量}_{\text{line},t} + M_{\text{line},t} \ge \min(\text{min\_usage},\ \text{通常能力}_t)$。使用量は代替ラインとしての生産を含みます。
 - **保管能力の超過** $G_{l,t} \le \text{max\_storage\_overflow}$: 保管能力の行の左辺に $-G$ を加えます。
 - **最大在庫** $X_{p,t}$: $I_{p,t} - X_{p,t} \le \text{max\_inventory\_qty}_p$。
+- **前倒しの上限**（`prebuild_max_weeks` = $n$）: $I_{p,t} - X^{\text{pre}}_{p,t} \le \max\left(\sum_{r=t+1}^{t+n} d^{\text{need}}_{p,r} + SS^{\text{target}}_{p,t} + q_{p,t},\ L_{p,t}\right)$。$d^{\text{need}}$ は供給先と親品目の分を含む需要、$q$ はロット1回分の余裕、$L_{p,t}$ は期首在庫と確定した入荷から自拠点の販売を引いた残りです。$X^{\text{pre}}$ の単価は欠品の単価の最大値の 10 倍なので、ほかに方法がないときだけ超えます。$L$ から供給先と親品目の分を引かないのは、その分を引くと、上限を守るためだけに不要な生産や出荷をする計画になるためです。
 - **安全在庫の割合評価**（`safety_stock_basis = "ratio"`）: $SS_{p,t} - Y_{p,t,k} \le 0.2\,k\,SS^{\text{target}}_{p,t}$（$k=1,\dots,4$）。$Y$ の単価は $0.2\,c^{SS}_p$ です。不足が目標の 20% 増えるごとに、1個あたりのペナルティが基本の 1.0 倍から 1.8 倍まで上がります。不足をそのまま目標で割って評価すると、目標の大きい品目ほど1個あたりが安くなり、不足がその品目に集まります。
 
 整数計画では、LP が拡張を使った週だけ、最大拡張量までの切り上げを認めます。最大在庫と保管能力には丸めの後の調整がなく、ロットの切り上げで超えた量は応答に出します。
@@ -251,7 +252,7 @@ Clarabel の主双対内点法により得られた双対変数（Dual Variables
 - **期首ロット失効（`init_lots`）**: FEFO で需要を消費したときの週別失効見込み量を、在庫バランスの右辺に加算（`min_remaining_shelf_life_weeks` で前倒し）。
 - **保管能力の UOM 換算**: 保管上限の係数を $1/\text{factor}$（`storage_capacity_uom` と `uom_factors`）。
 - **ゴーストペア**: 計画行が無い供給元を、期首在庫と入荷予定だけを持つノードとして追加（`supplier_pair_missing_in_facts`）。
-- **動的ソーシング（`config.dynamic_sourcing`）**: クォータ指定のない着地の全ルートを `TR` 変数にして、LP が経路を選ぶ。
+- **動的ソーシング（`config.dynamic_sourcing`、品目ごとには `sourcing_mode`）**: クォータ指定のない着地の全ルートを `TR` 変数にして、LP が経路を選ぶ。
 - **拠点能力行**: 未割当の生産ペアが1つでもある拠点では、その拠点の全生産ペアの合計を拠点能力で制約する。
 
 ### 8.2 BOM の有効期間（`valid_from` / `valid_to`）

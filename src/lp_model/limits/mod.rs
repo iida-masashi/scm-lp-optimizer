@@ -22,6 +22,7 @@ use super::{var_idx, LpModel, SLOT_R};
 
 use read::LimitBuilder;
 
+pub(super) use fit::firm_receipts;
 pub use rows::relax_inventory_limits;
 pub(super) use rows::add_limits;
 pub use validate::validate;
@@ -109,9 +110,7 @@ pub fn apply(model: &mut LpModel, req: &OptimizeRequestPayload) -> Result<(), Op
     if on.quantity_limits {
         inventory_min = b.add_quantity_limits(req)?;
     }
-    if on.lot_sizes {
-        b.add_max_lots(req);
-    }
+    b.add_max_lots(req);
     if on.transport_capacity {
         b.add_transport_capacities(req);
         b.add_vehicle_limits();

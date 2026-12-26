@@ -113,7 +113,9 @@
       "min_shipping_qty": 10,
       "shipping_lot_size": 10,
       "max_shipping_qty": null,
-      "quota_pct": null
+      "quota_pct": null,
+      "lot_sizing": null,
+      "usage": null
     }
   ],
   "item_locations": [
@@ -153,7 +155,13 @@
       "goods_receipt_days": null,
       "goods_issue_days": null,
       "shelf_life_weeks": null,
-      "expired_stock_penalty": null
+      "expired_stock_penalty": null,
+      "sourcing_mode": null,
+      "expired_stock": null,
+      "lot_sizing": null,
+      "safety_stock_basis": null,
+      "demand_policy": null,
+      "prebuild_max_weeks": null
     }
   ],
   "locations": [
@@ -167,7 +175,8 @@
       "allocation_priority": null,
       "storage_capacity_uom": null,
       "inbound_handling_cost": null,
-      "outbound_handling_cost": null
+      "outbound_handling_cost": null,
+      "holding_cost_basis": null
     }
   ],
   "init_inventory": [
@@ -201,7 +210,8 @@
       "location": "LOC_CODE",
       "sku": "SKU_CODE",
       "line_id": "LINE_02",
-      "efficiency_rate": 0.8
+      "efficiency_rate": 0.8,
+      "usage": null
     }
   ],
   "uom_factors": [

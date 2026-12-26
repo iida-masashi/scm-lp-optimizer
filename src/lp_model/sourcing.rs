@@ -6,11 +6,12 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::schema::{ModelWarning, OptimizeRequestPayload, OptimizerError, SolverConfig, SourceType, SourcingQuotaRow, UndefinedSource};
+use crate::schema::{ModelWarning, OptimizeRequestPayload, OptimizerError, SolverConfig, SourceType, SourcingQuotaRow, TransportRouteRow, UndefinedSource};
 
 use super::discrete::is_milp;
 use super::lp::FormulatedLp;
 use super::objective::ObjectiveCoeffs;
+use super::options::{is_manual, route_lots_on};
 use super::limits::edge_flow;
 use super::soft::SoftKind;
 use super::{var_idx, LpModel, SLOT_E, SLOT_P};
@@ -80,17 +81,27 @@ pub(super) fn soft_destinations(req: &OptimizeRequestPayload) -> HashSet<(String
 /// `quota_pct` of destinations with shipping lots as soft quotas (MILP).
 fn lot_quota_routes(req: &OptimizeRequestPayload) -> Vec<SourcingQuotaRow> {
     let cfg = &req.config;
-    if !is_milp(req) || cfg.legacy_openscm_parity || cfg.formulation_mode == "glop" || !cfg.constraints.lot_sizes {
+    if !is_milp(req) || cfg.legacy_openscm_parity || cfg.formulation_mode == "glop" {
         return Vec::new();
     }
-    let mut routes: BTreeMap<(&str, &str), Vec<&crate::schema::TransportRouteRow>> = BTreeMap::new();
+    let mut routes: BTreeMap<(&str, &str), Vec<&TransportRouteRow>> = BTreeMap::new();
     for r in &req.transport_routes {
         routes.entry((&r.to_location, &r.sku)).or_default().push(r);
     }
     routes
         .into_values()
+        .map(|mut rs| {
+            // As in `MasterLookups::in_plan`.
+            if rs.iter().any(|r| !is_manual(r.usage)) {
+                rs.retain(|r| !is_manual(r.usage));
+            }
+            rs
+        })
         .filter(|rs| rs.len() >= 2 && rs.iter().all(|r| r.quota_pct.is_some()))
-        .filter(|rs| rs.iter().any(|r| r.min_shipping_qty.unwrap_or(0) > 0 || r.shipping_lot_size.unwrap_or(1) > 1))
+        .filter(|rs| {
+            let lots = |r: &TransportRouteRow| r.min_shipping_qty.unwrap_or(0) > 0 || r.shipping_lot_size.unwrap_or(1) > 1;
+            rs.iter().any(|r| lots(r) && route_lots_on(r, cfg))
+        })
         .flatten()
         .map(|r| SourcingQuotaRow {
             source_type: SourceType::Transport,

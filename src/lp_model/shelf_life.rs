@@ -118,7 +118,7 @@ pub(super) fn add_columns(model: &LpModel, cfg: &SolverConfig, k: &ObjectiveCoef
         for t in 0..t_len {
             let col = lp.add_soft_col(SoftKind::ShelfLife, f64::INFINITY, penalty(k, p, s), &cfg.cost_weights);
             let mut terms = vec![(var_idx(p, t, SLOT_I, t_len), 1.0)];
-            match cfg.expired_stock {
+            match model.options[p].expired_stock {
                 ExpiredStock::Continue => terms.push((col, -1.0)),
                 ExpiredStock::Dispose => {
                     lp.eq_rows[p * t_len + t].terms.push((col, -1.0));

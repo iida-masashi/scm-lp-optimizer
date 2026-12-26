@@ -130,7 +130,7 @@ pub(super) fn build_objective(model: &LpModel, cfg: &SolverConfig, base_vars: us
     for (p, pair) in model.all_pairs.iter().enumerate() {
         let pc = k.pairs[p];
         for t in 0..t_len {
-            c[var_idx(p, t, SLOT_I, t_len)] = holding_coeff(cfg, pc.hc, t, t_len);
+            c[var_idx(p, t, SLOT_I, t_len)] = holding_coeff(model.options[p].holding_cost_basis, pc.hc, t, t_len);
             let shortage = k.shortage(model, cfg, p, t);
             if model.backorder_pairs.contains(&p) {
                 c[var_idx(p, t, SLOT_U, t_len)] = k.backlog[p]
@@ -157,8 +157,8 @@ pub(super) fn build_objective(model: &LpModel, cfg: &SolverConfig, base_vars: us
 
 /// Cost of one unit in stock at the end of week `t`. On the average basis it counts half in this week
 /// and half in the next one, so the last week carries half (the opening stock is a constant).
-fn holding_coeff(cfg: &SolverConfig, hc: f64, t: usize, t_len: usize) -> f64 {
-    match cfg.holding_cost_basis {
+fn holding_coeff(basis: HoldingCostBasis, hc: f64, t: usize, t_len: usize) -> f64 {
+    match basis {
         HoldingCostBasis::Average if t + 1 == t_len => 0.5 * hc,
         _ => hc,
     }

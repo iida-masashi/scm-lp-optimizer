@@ -242,6 +242,23 @@ fn check_limits(ctx: &DiagnosisContext<'_>, trace: &mut Trace, row: &SkuPsiDetai
             full.push(("輸送能力", p, ship, load, cap, step));
         }
     }
+    let before = t.checked_sub(1).and_then(|before| Some((before, m.soft.prebuild.get(&p)?, psi(p, before)?)));
+    if let Some((before, limit, r)) = before.filter(|(before, limit, r)| r.ending_inv + 1.0 > limit.max[*before]) {
+        let max = limit.max[before];
+        trace.add(Factor {
+            category: "quantity_limit",
+            location: &row.location,
+            target_id: &row.sku,
+            week_start: &m.weeks[before],
+            summary: format!(
+                "{} の {}（{}週）の在庫 {:.0} が、前倒しの上限 {max:.0}（prebuild_max_weeks = {}）に達しているため、これ以上早く用意できません。",
+                row.location, row.sku, m.weeks[before], r.ending_inv, limit.weeks
+            ),
+            metric_label: "在庫",
+            metric_value: r.ending_inv,
+            limit_value: Some(max),
+        });
+    }
     for (what, at, week, qty, limit, step) in full {
         if qty + step <= limit + 1e-6 {
             continue;

@@ -97,6 +97,7 @@ fn alternate_line_covers_primary_line_shortfall() {
         sku: "FG".to_string(),
         line_id: "L2".to_string(),
         efficiency_rate: Some(0.5),
+        ..Default::default()
     }];
     let resp = run_optimization(&req).unwrap();
     // L1 gives 50, L2 (efficiency 0.5 -> 2 capacity per unit) gives another 50.
@@ -198,6 +199,7 @@ fn ghost_supplier_pair_is_added_without_supply_variables() {
         shipping_lot_size: None,
         max_shipping_qty: None,
         quota_pct: None,
+        ..Default::default()
     }];
     req.init_inventory.push(InitInventoryRow {
         location: "SUPPLIER".to_string(),
@@ -259,6 +261,7 @@ fn dynamic_sourcing_keeps_all_routes_as_edges() {
         shipping_lot_size: None,
         max_shipping_qty: None,
         quota_pct: None,
+        ..Default::default()
     };
     req.transport_routes = vec![route("PLANT", 0, 1.0), route("PLANT2", 1, 2.0)];
 
@@ -283,6 +286,7 @@ fn route(from: &str, to: &str, lt: i64, cost: f64) -> TransportRouteRow {
         shipping_lot_size: None,
         max_shipping_qty: None,
         quota_pct: None,
+        ..Default::default()
     }
 }
 

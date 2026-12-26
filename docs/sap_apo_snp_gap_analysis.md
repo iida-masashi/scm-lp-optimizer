@@ -80,7 +80,7 @@ MILP は計算を速くするため、生産量などに理論上の上限を設
 
 | # | SAP SNP オプティマイザ | 判定 | scm-lp-optimizer | 出典 |
 | :--- | :--- | :---: | :--- | :--- |
-| [A1](https://github.com/iida-masashi/scm-lp-optimizer/issues/3) | 供給元をコストで選ぶ | 一部 | `dynamic_sourcing: true` で LP が費用から選ぶ。既定では求解前に「リードタイムが短い順、次に輸送費が安い順」で1経路に絞り（`builder.rs` の `build_transport_graph`）、より安い経路があれば警告 `cheaper_route_not_used` を返す。LT1・単価50 と LT2・単価0.5 の比較では、既定は全量 310 を高い経路で輸送し、`true` では 250 を安い経路に回した | [Source Determination (Optimizer)][sap-09] |
+| [A1](https://github.com/iida-masashi/scm-lp-optimizer/issues/3) | 供給元をコストで選ぶ | 一部 | `dynamic_sourcing: true`（品目ごとには `sourcing_mode`）で LP が費用から選ぶ。既定では求解前に「リードタイムが短い順、次に輸送費が安い順」で1経路に絞り（`builder.rs` の `build_transport_graph`）、より安い経路があれば警告 `cheaper_route_not_used` を返す。LT1・単価50 と LT2・単価0.5 の比較では、既定は全量 310 を高い経路で輸送し、`true` では 250 を安い経路に回した | [Source Determination (Optimizer)][sap-09] |
 | [A2](https://github.com/iida-masashi/scm-lp-optimizer/issues/4) | 複数の PPM/PDS（製法）から選ぶ | なし | 拠点×品目に製法は1つ。代替ラインは選べるが、代替 BOM は選べない | [Source Determination (Optimizer)][sap-09] |
 | A3 | 代替資源 | 対応 | `line_eligibility`（効率差を考慮、`capacity.rs` の `add_alt_line_vars`） | [Optimization-Based Planning][sap-01] |
 | [A4](https://github.com/iida-masashi/scm-lp-optimizer/issues/5) | 輸送能力 | 対応 | `transport_capacities`。区間と週ごとに、複数品目の合計を単位換算して制限する（`limits/read.rs`） | [Optimization-Based Planning][sap-01] |

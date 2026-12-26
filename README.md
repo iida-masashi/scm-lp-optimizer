@@ -64,6 +64,7 @@
 ### 主な特徴
 
 * **計画条件の切り替え**: コスト種別ごとの重み（`cost_weights`）、制約ごとの有効・無効（`constraints`）、保管コストの計算基準（`holding_cost_basis`）を、マスタを変えずに `config` で指定できます（[データ辞書 2章](docs/data_dictionary.md#2-ソルバー設定-config-solverconfig)）。
+* **品目ごとの処理の選択**: 供給元の選び方、期限切れ在庫の扱い、ロットの適用、受注残の扱い、前倒しの上限、緊急時だけ使うラインと経路などを、マスタの行ごとに選べます（[データ辞書 3.23](docs/data_dictionary.md#323-行ごとの処理の選択)）。
 * **需要の優先順位と納期**: 需要を区分（受注・予測、顧客グループなど）に分け、優先順位かペナルティの倍率で差をつけられます。品目別の最大遅延と、前回計画からの変動幅も指定できます。
 * **供給元と物流**: 供給元の費用による選択（`dynamic_sourcing`）、生産・輸送・調達の期間別の目標配分、荷役の能力と費用、輸送手段の固定費と台数を扱います。
 * **期間と数量で変わる条件**: リードタイム、生産レート、歩留まりは期間別に、単価は数量の区間別（残業、数量割引など）に指定できます。
@@ -297,7 +298,7 @@ CLI の `--objective` は入力 JSON の `config.profit_maximization` より優�
 | `item_locations` | 推奨 | 拠点×品目マスタ。外部調達可否 (`can_procure`)、製造LT (`production_lt`)、調達LT (`procurement_lt_weeks`)、各種最小ロット・刻みロット、売価 (`price`)、原価 (`cost`)、調達単価 (`procurement_unit_cost`)、利益最大化用の `variable_selling_cost` / `variable_cost` / `terminal_inventory_value` 等を定義します。 |
 | `bom` | 任意 | 部品表マスタ。製造拠点 (`target_location`)、親品目 (`parent_sku`)、子品目 (`child_sku`)、構成員数 (`quantity`)、使用ライン (`line_id`)、時間あたり生産レート (`rate_per_hour`)、歩留まり (`yield_rate`)、スクラップ率 (`scrap_rate`)、有効期間 (`valid_from` / `valid_to`: 親の着手週が範囲内の行のみ有効) を定義します。 |
 | `transport_routes` | 任意 | 拠点間輸送ルートマスタ。出荷元 (`from_location`)、入荷先 (`to_location`)、品目 (`sku`)、輸送LT (`transport_lt`)、単位輸送費 (`transport_cost_per_unit`)、輸送ロット、配分比率 (`quota_pct`) を定義します。 |
-| `line_eligibility` | 任意 | 代替ライン（`location` / `sku` / `line_id` / `efficiency_rate`）。主ラインの超過分を代替ラインへ逃がす変数 `PA` を追加し、内訳は `alt_line_usage` に返します。 |
+| `line_eligibility` | 任意 | 代替ライン（`location` / `sku` / `line_id` / `efficiency_rate` / `usage`）。主ラインの超過分を代替ラインへ逃がす変数 `PA` を追加し、内訳は `alt_line_usage` に返します。 |
 | `uom_factors` | 任意 | 品目の UOM 換算係数（`sku` / `uom` / `factor`）。`locations[].storage_capacity_uom` と組み合わせて保管能力の消費係数を決めます。 |
 | `init_lots` | 任意 | 期首ロット（`location` / `sku` / `qty` / `expiry_week`）。FEFO で週別の失効見込みを在庫収支に反映します。`init_inventory` が無いペアは合計が期首在庫になります。 |
 | `lines` | 任意 | 製造ライン能力マスタ。拠点 (`location`)、ラインID (`line_id`)、最大能力 (`max_capacity`)、週間稼働時間 (`available_hours_per_week`) を定義します。 |
@@ -315,7 +316,7 @@ CLI の `--objective` は入力 JSON の `config.profit_maximization` より優�
 | `lead_time_periods` / `cost_tiers` | 任意 | 期間別のリードタイム / 数量別の単価。 |
 | `substitutions` | 任意 | 旧品から後継品への切り替え。 |
 | `planning_scope` | 任意 | 計画する拠点・品目・週の範囲。範囲の外は `facts` の数量のまま。 |
-| `backorder_skus` | 任意 | 未充足を翌週へ繰り越す（バックオーダー扱いの）品目コードの一覧。 |
+| `backorder_skus` | 任意 | 未充足を翌週へ繰り越す（バックオーダー扱いの）品目コードの一覧。拠点ごとに変えるには `item_locations.demand_policy` を使います。 |
 
 ### 7.2 レスポンス JSON (`OptimizeResponsePayload`) の構成要素
 
@@ -593,6 +594,7 @@ scm-lp-optimizer/
 │   │   ├── soft.rs                    # 費用を払って超えられる制約（能力拡張・最低稼働・最大在庫・安全在庫の設定）
 │   │   ├── limits/                    # 週別の上限・輸送能力・休業週・変動幅（検査・読み取り・確定数量との調整・制約行）
 │   │   ├── demand.rs                  # 需要区分・優先順位・最大遅延
+│   │   ├── options.rs                 # マスタの行ごとの処理の選択（ItemOptions）
 │   │   ├── sourcing.rs                # 供給元の配分
 │   │   ├── logistics.rs               # 荷役・輸送手段・入出庫の処理日数
 │   │   ├── periods.rs                 # 期間別のリードタイム・生産レート・歩留まり
@@ -657,6 +659,7 @@ scm-lp-optimizer/
     ├── milp_solver_test.rs            # MILP ソルバーの停止・時間制限
     ├── profit_objective_test.rs       # 利益最大化モード
     ├── parity_test.rs                 # openSCM との数値パリティ（7シナリオ、互換モード）
+    ├── master_flags_test.rs           # マスタの行ごとの処理の選択
     ├── limits_test.rs                 # 週別の上限・輸送能力・最大ロット・休業週
     ├── route_lots_and_caps_test.rs    # 経路別の輸送ロット・配分と動的調達の併用・調達能力
     ├── psi_balance_test.rs            # PSI 明細の収支

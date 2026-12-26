@@ -160,6 +160,7 @@ fn firmed_shipment_survives_supply_clip_and_matches_transport_flows() {
         shipping_lot_size: Some(10),
         max_shipping_qty: None,
         quota_pct: None,
+        ..Default::default()
     }];
     let resp = run_optimization(&req).unwrap();
     assert_eq!(qty(&resp, "DC", "FG", Some(WEEKS[1])), 30);
