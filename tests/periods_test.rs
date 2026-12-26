@@ -75,6 +75,50 @@ fn rate_and_yield_follow_the_valid_bom_row() {
 }
 
 #[test]
+fn nothing_is_made_in_weeks_without_a_valid_bom_row() {
+    let warned = |r: &OptimizeResponsePayload, code: &str| -> Vec<Option<String>> {
+        r.warnings.iter().filter(|w| w.code == code && w.sku.as_deref() == Some("X")).map(|w| w.week.clone()).collect()
+    };
+    for solver in all_solvers() {
+        let mut v = chain(solver, 50.0);
+        v["bom"][0]["valid_to"] = json!(W[1]);
+        let r = run(&v);
+        assert_eq!(of(&r, "P", "X", |d| d.production_qty), [100, 100, 0, 0, 0, 0], "{solver}: full weeks ahead of the end");
+        assert_eq!(of(&r, "P", "M", |d| d.bom_demand_qty), [200.0, 200.0, 0.0, 0.0, 0.0, 0.0], "{solver}");
+        assert_eq!(of(&r, "DC", "X", |d| d.shortage_qty).iter().sum::<f64>(), 100.0, "{solver}");
+        assert_eq!(warned(&r, "bom_not_valid"), [Some(W[2].to_string())], "{solver}");
+        check_balance(&r, solver);
+
+        // openSCM goes on without the material.
+        let mut legacy = v.clone();
+        legacy["config"]["legacy_openscm_parity"] = json!(true);
+        let r = run(&legacy);
+        assert_eq!(of(&r, "P", "X", |d| d.production_qty), [50; 6], "{solver}");
+        assert!(warned(&r, "bom_not_valid").is_empty(), "{solver}");
+
+        // A gap between two rows; the start week counts, and a firm quantity stays.
+        v["item_locations"][1]["production_lt"] = json!(1);
+        let mut later = v["bom"][0].clone();
+        later["valid_from"] = json!(W[3]);
+        later["valid_to"] = Value::Null;
+        v["bom"].as_array_mut().unwrap().push(later);
+        let made = of(&run(&v), "P", "X", |d| d.production_qty);
+        assert!(made[3] == 0 && made[2] > 0 && made[4] > 0, "{solver}: {made:?}");
+        let firm = v["facts"].as_array_mut().unwrap().iter_mut().find(|f| f["location"] == "P" && f["sku"] == "X" && f["week_start"] == W[3]).unwrap();
+        firm["is_fixed"] = json!(true);
+        firm["production_qty"] = json!(30);
+        let r = run(&v);
+        assert_eq!(of(&r, "P", "X", |d| d.production_qty)[3], 30, "{solver}");
+        assert_eq!(warned(&r, "firm_production_without_bom"), [Some(W[3].to_string())], "{solver}");
+
+        // Rows that cover every start week together leave no gap.
+        v["bom"][1]["valid_from"] = json!(W[2]);
+        let r = run(&v);
+        assert!(warned(&r, "bom_not_valid").is_empty() && warned(&r, "firm_production_without_bom").is_empty(), "{solver}: {:?}", r.warnings);
+    }
+}
+
+#[test]
 fn the_start_week_decides_which_rate_applies() {
     for solver in all_solvers() {
         let mut v = chain(solver, 300.0);

@@ -188,6 +188,8 @@ pub struct LpModel {
     pub protected_r: HashSet<(usize, usize)>,
     pub protected_e: HashSet<(usize, usize)>,
     pub has_firm_cells: bool,
+    /// `(pair, completion week)` of made items without a BOM row that is valid in the start week.
+    pub without_bom: HashSet<(usize, usize)>,
     /// Retry mode after infeasibility: protected cells become `[0, qty]` with a large reward.
     pub relax_firm: bool,
     /// LP values at or below this are solver noise and read as 0 when building the integer plan
