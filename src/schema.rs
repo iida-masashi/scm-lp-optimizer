@@ -471,6 +471,10 @@ pub struct ProductionLineRow {
     /// Penalty per unit of capacity below `min_usage`.
     #[serde(default)]
     pub min_usage_penalty: Option<f64>,
+    /// An item the line is still set up for from the week before needs no new setup, and at most one
+    /// setup starts per week (MILP).
+    #[serde(default)]
+    pub setup_carryover: bool,
 }
 
 /// Bill of Materials row (`master_bom`).
@@ -1066,6 +1070,9 @@ pub struct LineSkuBreakdown {
     pub production_qty: i64,
     pub used_hours: f64,
     pub share_pct: f64,
+    /// A setup for the item starts this week (lines with `setup_carryover`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub setup_start: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

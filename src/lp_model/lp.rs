@@ -25,6 +25,16 @@ pub struct LineSetup {
     pub col: usize,
 }
 
+/// Setup state of an item on a line with `setup_carryover`.
+#[derive(Debug, Clone)]
+pub struct CarryCols {
+    pub p: usize,
+    /// Per week: 1 when a setup starts.
+    pub start: Vec<usize>,
+    /// Per week, and one more: 1 when the line is still set up from the week before.
+    pub carried: Vec<usize>,
+}
+
 /// Complete assembled matrix problem ready for an LP solver.
 #[derive(Debug, Clone, Default)]
 pub struct FormulatedLp {
@@ -63,6 +73,8 @@ pub struct FormulatedLp {
     pub stock_cells: Vec<(usize, usize, [usize; 3])>,
     /// Setup binaries per line, for items that also run on alternate lines (MILP).
     pub line_setups: Vec<LineSetup>,
+    /// Setup states on lines with `setup_carryover` (MILP).
+    pub carryover: Vec<CarryCols>,
     /// Columns of the limits that may be missed at a cost.
     pub soft: SoftCols,
     /// `(location, week) -> index into ub_rows` of the location capacity row.

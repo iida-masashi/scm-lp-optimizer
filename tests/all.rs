@@ -24,6 +24,7 @@ mod psi_balance_test;
 mod route_lots_and_caps_test;
 mod run_control_test;
 mod scm_fixes_test;
+mod setup_carryover_test;
 mod shelf_life_test;
 mod soft_limits_test;
 mod substitution_test;

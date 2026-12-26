@@ -1,4 +1,7 @@
-use crate::schema::{ClosureType, LimitType, OptimizeRequestPayload, OptimizerError};
+use std::collections::HashSet;
+
+use super::super::carryover::carried_items;
+use crate::schema::{ClosureType, ItemLocationRow, LimitType, OptimizeRequestPayload, OptimizerError};
 
 /// Reject entries that cannot be meant, before anything is planned.
 pub fn validate(req: &OptimizeRequestPayload) -> Result<(), OptimizerError> {
@@ -66,9 +69,18 @@ pub fn validate(req: &OptimizeRequestPayload) -> Result<(), OptimizerError> {
         let too_small = |max: Option<i64>, moq: Option<i64>, lot: Option<i64>| {
             max.is_some_and(|m| m < moq.unwrap_or(0).max(lot.unwrap_or(1)).max(1))
         };
-        if let Some(r) =
-            req.item_locations.iter().find(|r| too_small(r.max_production_qty, r.min_production_qty, r.production_lot_size))
-        {
+        // Where a run goes on over several weeks, its lots are not those of a week.
+        let carried = carried_items(req);
+        let discrete = req.config.discrete_weeks;
+        let weeks = req.facts.iter().map(|f| f.week_start.as_str()).collect::<HashSet<_>>().len();
+        let later_lots =
+            discrete.setups.is_some_and(|s| s < weeks && discrete.production_lots.is_none_or(|lots| lots > s));
+        let week_too_small = |r: &&ItemLocationRow| {
+            let carried = carried.contains(&(r.location.as_str(), r.sku.as_str()));
+            let moq = r.min_production_qty.filter(|_| !carried);
+            too_small(r.max_production_qty, moq, r.production_lot_size.filter(|_| !carried || later_lots))
+        };
+        if let Some(r) = req.item_locations.iter().find(week_too_small) {
             return err(format!(
                 "max_production_qty が最小生産量またはロットサイズより小さいため、生産できません（{}/{}）。",
                 r.location, r.sku

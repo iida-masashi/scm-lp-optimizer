@@ -6,10 +6,12 @@
 //!     charged in the objective and `setup_time_hours` consuming line capacity,
 //! and solved with HiGHS (`highs` crate, branch & cut). Duals do not exist for a MILP,
 //! so bottlenecks are reported as binding rows with marginal value 1.0 (same as openSCM).
+//! Setups that last over several weeks are formulated in [`carryover`].
 
 use std::collections::HashMap;
 
 use crate::graph::supplier_to_consumer_order;
+use crate::lp_model::carryover;
 use crate::lp_model::{
     var_idx, FormulatedLp, LineSetup, LpModel, SparseRow, SLOT_E, SLOT_I, SLOT_P, SLOT_R, SLOT_SS, SLOT_U,
 };
@@ -83,7 +85,7 @@ pub fn compute_milp_pair_ub(model: &LpModel) -> Vec<f64> {
                 extra += m * ub[dst];
             }
         }
-        ub[src] += extra;
+        ub[src] += extra + carryover::supply_beyond_need(model, src);
     }
     ub
 }
@@ -154,7 +156,7 @@ impl Builder<'_> {
 
 /// Per-unit production upper bound in week `t` from the primary line / location capacity, used
 /// to tighten big-M. Skipped for SKUs with alternate lines (their output is not capped by one line).
-fn production_capacity_ub(model: &LpModel, lp_line_mode: &HashMap<(String, String), (bool, f64, f64)>, p: usize, t: usize) -> Option<f64> {
+pub(crate) fn production_capacity_ub(model: &LpModel, lp_line_mode: &HashMap<(String, String), (bool, f64, f64)>, p: usize, t: usize) -> Option<f64> {
     let pair = &model.all_pairs[p];
     let key = model.key(p);
     let lk = &model.lookups;
@@ -190,7 +192,7 @@ fn production_capacity_ub(model: &LpModel, lp_line_mode: &HashMap<(String, Strin
 
 /// Units of `p` that overtime can add in week `t`: its line's, or all lines' of the location when
 /// `p` has no line.
-fn overtime_ub(model: &LpModel, lp: &FormulatedLp, p: usize, t: usize) -> f64 {
+pub(crate) fn overtime_ub(model: &LpModel, lp: &FormulatedLp, p: usize, t: usize) -> f64 {
     let loc = &model.all_pairs[p].location;
     let line = model.lookups.sku_to_line.get(&model.key(p));
     lp.soft
@@ -211,7 +213,7 @@ fn overtime_ub(model: &LpModel, lp: &FormulatedLp, p: usize, t: usize) -> f64 {
 
 /// Setup time (hours) of one run expressed in the line row's unit: hours on an hours-mode line,
 /// `capacity / hours * setup_time` units on a quantity-mode line.
-fn setup_time_coeff(line_mode: Option<(bool, f64, f64)>, s_time: f64) -> f64 {
+pub(crate) fn setup_time_coeff(line_mode: Option<(bool, f64, f64)>, s_time: f64) -> f64 {
     let (tb, hrs, max_cap) = line_mode.unwrap_or((false, 0.0, 0.0));
     if tb {
         s_time
@@ -298,6 +300,10 @@ pub fn formulate_milp(model: &LpModel, mut lp: FormulatedLp) -> MilpFormulation 
     for (week, col) in others {
         b.integer_cols.push(col);
         b.lp.integer_cells.push((week, model.n + col));
+    }
+    for (week, group, col) in carryover::add_columns(model, b.lp, &pair_ub) {
+        b.integer_cols.push(col);
+        b.lp.integer_cells.push((week, group));
     }
     b.lp.flow_cells = flow_cells(model, b.lp);
     let stock = |p: usize, t: usize| (t, p, [SLOT_I, SLOT_U, SLOT_SS].map(|slot| var_idx(p, t, slot, model.t_len)));
@@ -402,7 +408,8 @@ fn add_production_structure(
         model.bom_fixed.iter().any(|(c, f)| f.iter().zip(&model.bom_consumers[c]).any(|(&q, e)| q > 0.0 && e.0 == p));
     let has_alt = model.alt_line_edges.iter().any(|e| e.p == p);
     let prim_line = lk.sku_to_line.get(&key);
-    for t in 0..t_len {
+    // Weeks in which a run can go on have their own columns, see `carryover`.
+    for t in (0..t_len).filter(|&t| !model.carries_setup(p, t)) {
         b.cell = (t, p);
         let vi = var_idx(p, t, SLOT_P, t_len);
         let hi = b.lp.bounds[vi].1;

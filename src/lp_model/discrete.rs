@@ -57,6 +57,9 @@ pub fn validate(req: &OptimizeRequestPayload) -> Result<(), OptimizerError> {
     if req.config.time_decomposition.is_some_and(|d| d.step() == 0 || d.step() > d.window_weeks) {
         return err("time_decomposition の window_weeks と fixed_weeks には 1 以上を指定し、fixed_weeks は window_weeks 以下にしてください。".into());
     }
+    if req.config.legacy_openscm_parity && req.lines.iter().any(|l| l.setup_carryover) {
+        return err("legacy_openscm_parity では lines.setup_carryover を使えません。".into());
+    }
     let used = req.config.discrete_weeks != Default::default()
         || req.config.time_decomposition.is_some()
         || req.bom.iter().any(|r| r.fixed_quantity.is_some())
@@ -96,5 +99,15 @@ pub fn warnings(req: &OptimizeRequestPayload) -> Vec<ModelWarning> {
             "発注の固定費（fixed_procurement_cost）で発注をまとめるのは solver = \"milp\" だけです。費用の内訳（final_plan）には含めています。",
         )
     });
-    material.chain(orders).collect()
+    let lines = req.lines.iter().filter(|l| l.setup_carryover).map(|l| ModelWarning {
+        code: "milp_only_setting".to_string(),
+        location: Some(l.location.clone()),
+        sku: None,
+        week: None,
+        message: format!(
+            "段取りの引き継ぎ（setup_carryover）は solver = \"milp\" でだけ使います。ライン {} は引き継ぎなしで計画しました。",
+            l.line_id
+        ),
+    });
+    material.chain(orders).chain(lines).collect()
 }

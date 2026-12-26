@@ -85,6 +85,7 @@ def build_payload(csv_dir: Path) -> dict[str, Any]:
                 "max_overtime": parse_opt_float(r.get("max_overtime")),
                 "min_usage": parse_opt_float(r.get("min_usage")),
                 "min_usage_penalty": parse_opt_float(r.get("min_usage_penalty")),
+                "setup_carryover": bool(parse_opt_bool(r.get("setup_carryover"))),
             }
         )
 

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use crate::lp_model::{FormulatedLp, LpModel};
 
-use super::{bom_out_qty, transport_out_qty, Lanes, PairWeekKey};
+use super::{bom_out_qty, transport_out_qty, Lanes, PairWeekKey, Runs};
 
 /// What leaves (or, if negative, enters) the stock of each pair per week in the LP solution besides demand,
 /// draws and receipts: substitution, scrapped stock and uncovered need of fixed orders.
@@ -27,6 +27,7 @@ pub(super) fn extra_outflow(x: &[f64], lp: Option<&FormulatedLp>, model: &LpMode
 
 /// Demand covered per edge of `model.substitution` and week. The solver is indifferent between using up the
 /// old item now or later, so the flows are moved to later weeks as far as the old item's stock allows.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn plan_flows(
     x: &[f64],
     lp: Option<&FormulatedLp>,
@@ -35,6 +36,7 @@ pub(super) fn plan_flows(
     replen_out: &HashMap<PairWeekKey, i64>,
     ship_out: &HashMap<PairWeekKey, i64>,
     lanes: &Lanes,
+    runs: &Runs,
 ) -> Vec<Vec<f64>> {
     let (sub, t_len) = (&model.substitution, model.t_len);
     let mut flows = vec![vec![0.0; t_len]; sub.edges.len()];
@@ -62,7 +64,7 @@ pub(super) fn plan_flows(
             sub.edges.iter().zip(flows).filter(|(o, _)| o.demand == p).map(|(_, f)| f[t]).sum()
         };
         let need: Vec<f64> =
-            (0..t_len).map(|t| model.demand[p][t] + bom_out_qty(model, prod_raw, p, t)).collect();
+            (0..t_len).map(|t| model.demand[p][t] + bom_out_qty(model, prod_raw, runs, p, t)).collect();
         let mut stock = Vec::with_capacity(t_len);
         let mut inv = model.lookups.init_inv_map.get(&model.key(p)).copied().unwrap_or(0.0);
         for t in 0..t_len {

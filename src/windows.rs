@@ -210,10 +210,17 @@ fn stage_lp(lp: &FormulatedLp, integer_cols: &[usize], whole: &[usize], decided:
             cell.iter().for_each(|&j| (state[j], later[j]) = (Col::Kept(plan[j]), week >= last));
         }
     }
+    let mut flow = vec![false; lp.num_vars];
+    lp.flow_cells.iter().for_each(|f| flow[f.0] = true);
+    let carried: BTreeSet<usize> = lp.carryover.iter().flat_map(|c| &c.start).copied().collect();
+    let of_line = integer_cols.iter().zip(&lp.integer_cells).filter(|(j, _)| carried.contains(j));
+    let setup_lines: BTreeSet<usize> = of_line.map(|(_, c)| c.1).collect();
     let pairs = lp.stock_cells.last().map_or(0, |c| c.1 + 1);
     for (&j, &(week, group)) in integer_cols.iter().zip(&lp.integer_cells) {
         if decided[j] || week >= last || (group < pairs && near.is_some_and(|n| !n.contains(&group))) {
-            state[j] = Col::Kept(plan[j]);
+            // The setup states of the later weeks follow those of the stage.
+            let follows = !decided[j] && setup_lines.contains(&group) && !flow[j] && near.is_none_or(|n| n.contains(&group));
+            state[j] = if follows { Col::Open } else { Col::Kept(plan[j]) };
         }
     }
     // The model ends where the later weeks begin.
@@ -261,10 +268,8 @@ fn stage_lp(lp: &FormulatedLp, integer_cols: &[usize], whole: &[usize], decided:
         Some(out)
     };
     out.eq_rows = lp.eq_rows.iter().filter(applies).filter_map(row).collect();
-    let mut whole_number = vec![false; lp.num_vars];
-    integer_cols.iter().for_each(|&j| whole_number[j] = true);
     let applied = lp.eq_rows.iter().filter(applies).filter(|r| r.terms.iter().any(|t| state[t.0] == Col::Open));
-    let inexact: Vec<bool> = applied.map(|r| r.terms.iter().any(|t| state[t.0] != Col::Open && !whole_number[t.0])).collect();
+    let inexact: Vec<bool> = applied.map(|r| r.terms.iter().any(|t| state[t.0] != Col::Open && !decided[t.0])).collect();
     for i in (0..inexact.len()).filter(|&i| inexact[i]) {
         let j = out.add_col(INACCURACY, 0.0);
         out.bounds[j].0 = -INACCURACY;

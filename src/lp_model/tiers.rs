@@ -133,7 +133,7 @@ pub(super) fn add_tier_columns(model: &LpModel, cfg: &SolverConfig, k: &Objectiv
         let kind = tiers.kind();
         for t in 0..model.t_len {
             let ((col, share), lots) = match tiers.source {
-                Source::Production => ((var_idx(tiers.p, t, SLOT_P, model.t_len), 1.0), model.production_lots(tiers.p, t)),
+                Source::Production => ((var_idx(tiers.p, t, SLOT_P, model.t_len), 1.0), model.run_lots(tiers.p, t)),
                 Source::Route(e) => (edge_flow(model, tr_base, e, t), model.route_lots(e, t)),
                 Source::Purchase => ((var_idx(tiers.p, t, SLOT_E, model.t_len), 1.0), model.procurement_lots(tiers.p, t)),
             };

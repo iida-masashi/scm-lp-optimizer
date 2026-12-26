@@ -97,7 +97,7 @@
 | キー | 対象 |
 | :--- | :--- |
 | `production_lots` | 生産のロットサイズ |
-| `setups` | 生産の最小数量、段取り費・段取り時間、部品表の固定消費 |
+| `setups` | 生産の最小数量、段取り費・段取り時間、段取りの引き継ぎ、部品表の固定消費 |
 | `shipping` | 輸送の最小数量とロット（到着週で数える） |
 | `procurement` | 発注の最小数量、ロット、固定費（発注週で数える） |
 
@@ -183,10 +183,22 @@
 | `max_overtime` | `f64?` | 任意 | 無制限 | 1週間に拡張できる能力の上限。`overtime_cost` が必要 |
 | `min_usage` | `f64?` | 任意 | `null` | 毎週の最低稼働。`min_usage_penalty` が必要 |
 | `min_usage_penalty` | `f64?` | 任意 | `null` | 最低稼働に1単位足りないときのペナルティ |
+| `setup_carryover` | `bool` | 任意 | `false` | 段取りを翌週に引き継ぐ（MILP のみ） |
 
-- 上の4項目の単位は、ラインの能力と同じです。稼働時間で計画するライン（`available_hours_per_week` があり、全品目に `rate_per_hour` がある）は時間、それ以外は数量です。
+- 能力拡張と最低稼働の4項目の単位は、ラインの能力と同じです。稼働時間で計画するライン（`available_hours_per_week` があり、全品目に `rate_per_hour` がある）は時間、それ以外は数量です。
 - 能力が 0 の週は拡張できません。最低稼働は、その週の通常能力を超えません。
 - 最低稼働は生産だけで数え、段取り時間を含みません。需要が足りなければ、在庫になる分も生産します。
+
+`setup_carryover: true` のラインでは、前の週から同じ品目の段取りが続いていれば、新しい段取りをしません。
+
+- 段取り費、段取り時間、部品表の `fixed_quantity` は、段取りを始めた週に1回だけ計上します。始めた週は `line_utilizations[].sku_breakdown[].setup_start` に出ます。
+- `min_production_qty` と `production_lot_size` は、1回の段取りで作る全週の合計に適用します。週ごとの数量はロットの倍数になりません。`max_production_qty` は週ごとの上限のままです。
+- 始められる段取りは、1つのラインで週に1回です。1週間に作れるのは、前の週から続く品目と、新しく段取りした品目の、最大2品目です。段取り費も段取り時間もない品目も、この制限を受けます。
+- 別の品目の段取りを始めると、前の段取りは終わります。生産のない週をはさんでも、別の品目の段取りがなければ続きます。
+- 計画の開始時点では、どの品目の段取りもされていないものとします。
+- 引き継ぐのは `discrete_weeks.setups` の週までです。ロットの倍数にするのは、`discrete_weeks.production_lots` の週までに終わる段取りです。
+- 確定数量は必ず守ります。段取り費と固定の材料消費は計上し、段取り時間は能力から引きません。確定数量が2品目以上ある週は、その品目すべての段取りを認め、ほかの品目の段取りは始めません。確定数量はロットの計算に入れません。確定数量を含む段取りには、最小数量を適用しません。
+- このラインの品目は、`line_eligibility` で別のラインと併用できません（入力エラー）。別のラインの品目の代替ラインにもできません。
 - `constraints.production_capacity: false` では、拡張も最低稼働も使いません。
 
 ---
@@ -233,7 +245,7 @@
 | `can_procure` | `bool?` | 任意 | 自動判定 | 外部サプライヤーからの購買可否オーバーライド |
 | `production_lt` | `i64?` | 任意 | `0` | 製造リードタイム（週単位） |
 | `safety_lt_weeks` | `i64?` | 任意 | `0` | 安全リードタイム週数（製造開始ブロック期間に加算） |
-| `min_production_qty` | `i64?` | 任意 | `0` | 最小生産数量（製造MOQ） |
+| `min_production_qty` | `i64?` | 任意 | `0` | 最小生産数量（製造MOQ）。`lines.setup_carryover` のラインでは1回の段取りの合計に適用する |
 | `production_lot_size` | `i64?` | 任意 | `1` | 生産ロット刻み単位 |
 | `max_production_qty` | `i64?` | 任意 | 無制限 | 最大ロット。1週間に生産できる数量の上限 |
 | `min_procurement_qty` | `i64?` | 任意 | `0` | 最小購買発注数量（購買MOQ） |
@@ -552,7 +564,7 @@
 | `facts` | `Vec<FactRow>` | 最適化された `production_qty`, `replenishment_qty`, `order_release_qty`, `production_request`, `replenishment_request` を書き戻した全ファクト行 |
 | `edits` | `Vec<PlanEditRow>` | 入力から変化があったセルの差分（`location`, `sku`, `week_start` と上記5数量） |
 | `bottlenecks` | `Vec<Bottleneck>` | バインドしている能力制約（`description`, `marginal_value`） |
-| `line_utilizations` | `Vec<LineUtilizationRow>` | ライン×週の稼働率、使用数量・時間、`shadow_price`、品目内訳。能力を拡張した週は稼働率が 100% を超える |
+| `line_utilizations` | `Vec<LineUtilizationRow>` | ライン×週の稼働率、使用数量・時間、`shadow_price`、品目内訳（`setup_carryover` のラインでは、段取りを始めた週に `setup_start: true`）。能力を拡張した週は稼働率が 100% を超える。使用時間と稼働率に段取り時間は含まない |
 | `capacity_deviations` | `Vec<CapacityDeviationRow>` | 能力の拡張（`overtime`）、保管能力の超過（`storage_overflow`）、最低稼働の未達（`min_usage_shortfall`）。拠点・ライン・週ごとの量（`qty`、単位は `unit`）と費用（`cost`） |
 | `transport_flows` | `Vec<TransportFlowRow>` | 出荷週・到着週・数量・単価・金額。着地の入荷量を、計画で使った経路に配分する（動的調達は LP の経路別輸送量、それ以外はクォータ比率。単一調達で選ばれなかった経路は 0） |
 | `sku_psi_details` | `Vec<SkuPsiDetailRow>` | 拠点×品目×週の期首・入荷・需要・出荷・期末在庫（`ending_inv`）、安全在庫、欠品。LP の在庫収支と同じ式で計算する：初期ロットの期限切れ見込みは `expired_qty` として在庫から引き、計画開始前に発注した確定購買の入荷は `procurement_in_qty` に入れる。`backorder_skus` の品目は未充足を `backlog_qty`（週末時点の受注残）として翌週へ繰り越し、`shortage_qty` も受注残と同じ値になる。`max_delay_weeks` を過ぎて納入をあきらめた量は `lost_qty`。`shortage_qty` は応答で返す最終計画の欠品、`lp_shortage_qty` はロット丸めの前の解の欠品で、欠品の週がずれることがある。最大在庫を超えた量は `excess_inventory_qty`。期限切れと代替、部分計画の列は 3.5・3.21・3.22 |
@@ -585,7 +597,7 @@
 | `production` / `alternate_line` | 生産 / 代替ラインで作ったことによる追加費用 |
 | `overtime` / `storage_overflow` | 生産能力の拡張 / 保管能力の超過。`cost_weights` では、それぞれ `production` と `holding` の重みが掛かる |
 | `min_usage_penalty` / `excess_inventory_penalty` | 最低稼働の未達 / 最大在庫の超過。`cost_weights` の対象外 |
-| `setup` | 段取り費。`final_plan` では、生産のある週ごとに1回（使ったラインの数によらない）。`solver_solution` では MILP だけが計上する |
+| `setup` | 段取り費。`final_plan` では、生産のある週ごとに1回（使ったラインの数によらない）。`lines.setup_carryover` のラインでは、段取りを始めるごとに1回。`solver_solution` では MILP だけが計上する |
 | `procurement` / `transport` / `holding` | 調達 / 輸送 / 在庫保管 |
 | `procurement_fixed` | 発注の固定費。`final_plan` では発注のある週ごとに1回。`solver_solution` では MILP だけが計上する。`cost_weights` では `procurement` の重みが掛かる |
 | `transport_fixed` / `handling` | 輸送手段の固定費 / 荷役の費用。`cost_weights` では `transport` の重みが掛かる |
@@ -623,7 +635,7 @@
 | `firm_qty_not_feasible` | 確定数量を満たせないため緩和して解いた |
 | `procurement_clipped_to_capacity` | ロットに切り上げた発注が週間調達能力を超えるため、減らした |
 | `firm_exceeds_limit` | 確定数量が上限（`quantity_limits`、輸送能力、最大ロット、休業週、荷役能力、変動幅）を超えるため、確定数量を優先した |
-| `milp_only_setting` | 固定の材料消費、発注の固定費、下がる単価（`cost_tiers`）のどれかが設定されているが、LP のソルバーなので計画に使っていない |
+| `milp_only_setting` | 固定の材料消費、発注の固定費、下がる単価（`cost_tiers`）、段取りの引き継ぎ（`setup_carryover`）のどれかが設定されているが、LP のソルバーなので計画に使っていない |
 | `cheaper_route_not_used` | リードタイムが最短の経路だけを使っているが、より安い経路がある。`dynamic_sourcing` を `true` にすると費用で選ぶ |
 | `class_factor_ignored` | 利益最大化のため、需要区分の `shortage_penalty_factor` を使っていない |
 | `quota_not_applied` / `lead_time_not_applied` / `cost_tier_not_applied` | 対象の生産・経路・調達が計画にないため、行を無視した |

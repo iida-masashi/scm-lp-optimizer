@@ -136,7 +136,8 @@ fn solution_costs(model: &LpModel, cfg: &SolverConfig, k: &ObjectiveCoeffs, lp: 
 }
 
 /// The integer plan as reported in `sku_psi_details` and `transport_flows`. Every production run
-/// pays its setup cost, also when the solver (LP) ignored setups.
+/// (week with production, or a run over several weeks on a line that keeps its setup) pays its setup cost,
+/// also when the solver (LP) ignored setups.
 fn plan_costs(
     model: &LpModel,
     cfg: &SolverConfig,
@@ -176,7 +177,7 @@ fn plan_costs(
             b.shelf_life_penalty += shelf_life::penalty(k, p, s) * ((row.expired_qty - lots).max(0.0) + row.over_age_qty);
         }
         b.fixed_demand_penalty += freeze::uncovered_cost(model, k, p, row.uncovered_fixed_qty);
-        if made > 0.0 {
+        if post.runs.starts(&post.prod_raw, p, t) {
             b.setup += k.setup[p];
         }
 
