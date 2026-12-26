@@ -1,6 +1,6 @@
 //! Quantities a run must not change: `planning_scope` and deployment runs.
 
-mod common;
+use crate::common;
 use common::*;
 use scm_lp_optimizer::schema::{FactRow, OptimizeResponsePayload};
 use serde_json::{json, Value};

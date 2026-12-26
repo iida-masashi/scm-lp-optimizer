@@ -1,6 +1,6 @@
 //! Shelf life of receipts during the horizon (`item_locations.shelf_life_weeks`).
 
-mod common;
+use crate::common;
 use common::*;
 use serde_json::{json, Value};
 

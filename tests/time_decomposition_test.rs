@@ -1,7 +1,7 @@
 //! The MILP solved window by window (`config.time_decomposition`).
 #![cfg(feature = "highs")]
 
-mod common;
+use crate::common;
 
 use common::{brief, facts, run, try_run, weekly, W};
 use scm_lp_optimizer::schema::OptimizeResponsePayload;

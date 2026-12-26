@@ -2,6 +2,7 @@
 name = "scm-lp-optimizer"
 version = "0.1.0"
 edition = "2021"
+autotests = false
 description = "Standalone Multi-Period Capacitated Supply Chain LP Optimizer in Pure Rust"
 license = "MIT"
 
@@ -16,6 +17,14 @@ path = "src/bin/server.rs"
 [[bin]]
 name = "scm-lp-cli"
 path = "src/bin/cli.rs"
+
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+# Line numbers are enough for the tests, and the programs link and start faster.
+[profile.dev]
+debug = "line-tables-only"
 
 [dependencies]
 clarabel = "0.9"
