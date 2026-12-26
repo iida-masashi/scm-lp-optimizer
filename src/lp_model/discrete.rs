@@ -54,12 +54,16 @@ pub fn validate(req: &OptimizeRequestPayload) -> Result<(), OptimizerError> {
             r.location, r.sku
         ));
     }
+    if req.config.time_decomposition.is_some_and(|d| d.step() == 0 || d.step() > d.window_weeks) {
+        return err("time_decomposition の window_weeks と fixed_weeks には 1 以上を指定し、fixed_weeks は window_weeks 以下にしてください。".into());
+    }
     let used = req.config.discrete_weeks != Default::default()
+        || req.config.time_decomposition.is_some()
         || req.bom.iter().any(|r| r.fixed_quantity.is_some())
         || req.item_locations.iter().any(|r| r.fixed_procurement_cost.is_some());
     if used && req.config.legacy_openscm_parity {
         return err(
-            "legacy_openscm_parity では fixed_quantity / fixed_procurement_cost / discrete_weeks を使えません。".into()
+            "legacy_openscm_parity では fixed_quantity / fixed_procurement_cost / discrete_weeks / time_decomposition を使えません。".into()
         );
     }
     Ok(())

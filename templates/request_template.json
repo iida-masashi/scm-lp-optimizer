@@ -53,6 +53,7 @@
       "shipping": null,
       "procurement": null
     },
+    "time_decomposition": null,
     "highs_threads": 1
   },
   "facts": [

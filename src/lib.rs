@@ -16,6 +16,7 @@ pub mod solver_highs;
 #[path = "solver_highs_missing.rs"]
 pub mod solver_highs;
 pub mod ui;
+mod windows;
 
 use std::time::Instant;
 
@@ -26,7 +27,7 @@ use crate::lp_model::{
 };
 use crate::run::{Phase, RunControl};
 use crate::postprocess::extract_postprocess_output;
-use crate::schema::{OptimizeRequestPayload, OptimizeResponsePayload, OptimizerError, SolverConfig};
+use crate::schema::{OptimizeRequestPayload, OptimizeResponsePayload, OptimizerError, SolverConfig, TimeDecomposition};
 use crate::solver_clarabel::{solve_lp_clarabel, SolveResult};
 use crate::solver_highs::HighsRun;
 
@@ -76,7 +77,7 @@ impl SolverBackend {
         self,
         lp: &FormulatedLp,
         integer_cols: &'a [usize],
-        cfg: &SolverConfig,
+        cfg: &'a SolverConfig,
         control: &'a RunControl,
     ) -> Result<LoadedModel<'a>, OptimizerError> {
         control.check()?;
@@ -91,7 +92,8 @@ impl SolverBackend {
                 control.cancel_flag(),
             )?),
         };
-        Ok(LoadedModel { highs, control })
+        let windows = cfg.time_decomposition.filter(|_| self == Self::HighsMilp);
+        Ok(LoadedModel { highs, control, integer_cols, cfg, windows })
     }
 
     fn solve(
@@ -109,18 +111,36 @@ impl SolverBackend {
 struct LoadedModel<'a> {
     highs: Option<HighsRun<'a>>,
     control: &'a RunControl,
+    integer_cols: &'a [usize],
+    cfg: &'a SolverConfig,
+    windows: Option<TimeDecomposition>,
 }
 
 impl LoadedModel<'_> {
     fn solve(&mut self, lp: &FormulatedLp, time_limit_secs: f64) -> Result<SolveResult, OptimizerError> {
         self.control.check()?;
-        let result = match &mut self.highs {
-            None => solve_lp_clarabel(lp),
-            Some(run) => run.solve(lp, time_limit_secs),
-        }?;
+        let started = Instant::now();
+        let result = match (self.solve_in_windows(lp, time_limit_secs)?, &mut self.highs) {
+            (Some(result), run) => {
+                if let Some(run) = run {
+                    run.start_from(result.x.clone());
+                }
+                result
+            }
+            (None, None) => solve_lp_clarabel(lp)?,
+            (None, Some(run)) => run.solve(lp, (time_limit_secs - started.elapsed().as_secs_f64()).max(0.0))?,
+        };
         self.control.check()?;
         self.control.solved(&result);
         Ok(result)
+    }
+
+    fn solve_in_windows(&self, lp: &FormulatedLp, time_limit_secs: f64) -> Result<Option<SolveResult>, OptimizerError> {
+        let weeks = lp.integer_cells.iter().map(|c| c.0 + 1).max().unwrap_or(0);
+        match self.windows.filter(|w| w.window_weeks < weeks) {
+            Some(w) => windows::solve(lp, self.integer_cols, w, weeks, self.cfg, self.control, time_limit_secs),
+            None => Ok(None),
+        }
     }
 }
 

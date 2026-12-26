@@ -138,7 +138,7 @@ pub struct SoftCols {
     /// `(pair, week) -> column` of the uncovered need of fixed orders.
     pub uncovered: BTreeMap<(usize, usize), usize>,
     /// 0/1 columns of the MILP.
-    pub binaries: Vec<usize>,
+    pub binaries: Vec<(usize, usize)>,
 }
 
 /// Reject entries that cannot be meant, before anything is planned.

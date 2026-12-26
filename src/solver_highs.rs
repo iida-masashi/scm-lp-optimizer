@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use highs::{Col, HighsModelStatus, Model, RowProblem, Sense, SolvedModel};
 
 use crate::lp_model::FormulatedLp;
+use crate::milp::binding_rows;
 use crate::schema::{Bottleneck, OptimizerError};
 use crate::solver_clarabel::SolveResult;
 
@@ -165,14 +166,24 @@ impl<'a> HighsRun<'a> {
         // SAFETY: only reads the clock.
         let used = if self.continuous { unsafe { highs_sys::Highs_getRunTime(model.as_ptr()) } } else { 0.0 };
         model.set_option("time_limit", used + time_limit_secs);
-        let solved = model.solve();
+        let solved = model.try_solve();
         if self.cancel.load(Ordering::Relaxed) {
             return Err(OptimizerError::Cancelled);
         }
+        let solved = solved.map_err(|e| OptimizerError::SolverError {
+            message: "ソルバーがこの問題を解けませんでした。".into(),
+            status: 4,
+            solver_message: format!("HiGHS {e:?}"),
+        })?;
         let result = read_solution(&solved, lp, self.integer_cols, self.continuous)?;
         self.last = Some(result.x.clone());
         self.model = Some(solved.into());
         Ok(result)
+    }
+
+    /// Let the next MILP solve start from `x`.
+    pub fn start_from(&mut self, x: Vec<f64>) {
+        self.last = Some(x);
     }
 }
 
@@ -231,8 +242,8 @@ fn read_solution(
         x[j] = x[j].round();
     }
 
-    let mut bottlenecks = Vec::new();
     if continuous {
+        let mut bottlenecks = Vec::new();
         // LP duals (HiGHS row duals: equality rows first, then the <= rows).
         let duals = solved.get_solution().dual_rows().to_vec();
         let n_eq = lp.eq_rows.len();
@@ -248,17 +259,7 @@ fn read_solution(
         }
         return Ok(SolveResult { status: status_name, time_limit_reached, ..SolveResult::optimal(x, bottlenecks) });
     }
-    for row in &lp.ub_rows {
-        if let Some(ref desc) = row.bottleneck_desc {
-            if row.rhs <= 0.0 || row.rhs >= 1e15 {
-                continue;
-            }
-            let act: f64 = row.terms.iter().map(|&(j, v)| v * x[j]).sum();
-            if act >= row.rhs - 1e-4 {
-                bottlenecks.push(Bottleneck { description: desc.clone(), marginal_value: 1.0 });
-            }
-        }
-    }
+    let bottlenecks = binding_rows(lp, &x);
     let gap = solved.mip_gap();
     let mip_gap = (gap.is_finite() && gap >= 0.0).then_some(gap);
     Ok(SolveResult { x, bottlenecks, status: status_name, time_limit_reached, mip_gap })

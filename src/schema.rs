@@ -80,6 +80,9 @@ pub struct SolverConfig {
     pub safety_stock_basis: SafetyStockBasis,
     #[serde(default)]
     pub discrete_weeks: DiscreteWeekLimits,
+    /// MILP: solve the horizon window by window (absent: all weeks at once).
+    #[serde(default)]
+    pub time_decomposition: Option<TimeDecomposition>,
     #[serde(default)]
     pub demand_priority: DemandPriority,
     #[serde(default)]
@@ -138,6 +141,7 @@ impl Default for SolverConfig {
             holding_cost_basis: HoldingCostBasis::default(),
             safety_stock_basis: SafetyStockBasis::default(),
             discrete_weeks: DiscreteWeekLimits::default(),
+            time_decomposition: None,
             demand_priority: DemandPriority::default(),
             undefined_source_quota: UndefinedSource::default(),
             highs_threads: default_highs_threads(),
@@ -261,6 +265,24 @@ pub struct DiscreteWeekLimits {
     pub shipping: Option<usize>,
     /// Minimum, lot and fixed cost of purchase orders, by order week.
     pub procurement: Option<usize>,
+}
+
+/// Rolling windows of the MILP: whole lots and setups are decided for `window_weeks` weeks at a time,
+/// with the later weeks planned continuously; those of the first `fixed_weeks` weeks are then kept and
+/// the window moves on by as many weeks.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TimeDecomposition {
+    pub window_weeks: usize,
+    /// Default: half of the window.
+    #[serde(default)]
+    pub fixed_weeks: Option<usize>,
+}
+
+impl TimeDecomposition {
+    pub fn step(&self) -> usize {
+        self.fixed_weeks.unwrap_or(self.window_weeks.div_ceil(2))
+    }
 }
 
 /// How a safety-stock shortfall is penalized.

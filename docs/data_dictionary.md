@@ -71,7 +71,7 @@
 | `constraints` | `Object` | 全て `true` | 制約の種類ごとの有効・無効（下記 2.2） |
 | `holding_cost_basis` | `String` | `"ending"` | 保管コストを掛ける在庫。`"ending"` は週末在庫、`"average"` は週初と週末の平均 |
 | `safety_stock_basis` | `String` | `"quantity"` | 安全在庫の不足の評価方法。`"quantity"` は不足1個あたり一定、`"ratio"` は目標に対する不足の割合が大きいほど1個あたりを高くし、不足を目標に比例して分け合う |
-| `highs_threads` | `usize` | `1` | `highs` / `milp` のスレッド数。`0` は HiGHS に任せる。論理 CPU 数が上限。複数スレッドの MILP は、`milp_relative_gap` の範囲内で別の計画になることがある |
+| `highs_threads` | `usize` | `1` | `highs` / `milp` のスレッド数。`time_decomposition` では同時に解く問題の数。`0` は HiGHS に任せる。論理 CPU 数が上限。複数スレッドの MILP は、`milp_relative_gap` の範囲内で別の計画になることがある |
 
 ### 2.1 コストの重み (`cost_weights`)
 
@@ -102,6 +102,26 @@
 | `procurement` | 発注の最小数量、ロット、固定費（発注週で数える） |
 
 対象週より先は1個単位で計画し、丸めの後もロットの倍数にはしません。段取り時間と固定の材料消費は、計画にも在庫の計算にも含めません。段取り費と発注の固定費は、計画では考慮しませんが `final_plan` には計上します。未知のキーは入力エラーになります。
+
+### 2.1.2 期間ごとに分けて解く (`time_decomposition`)
+
+`solver = "milp"` のときだけ使います。整数が多く、全期間を一度に解くと制限時間内に良い計画が得られないときに指定します。省略すると全期間を一度に解きます。
+
+```json
+"time_decomposition": { "window_weeks": 2, "fixed_weeks": 1 }
+```
+
+| キー | 型 | 既定 | 内容 |
+| :--- | :--- | :--- | :--- |
+| `window_weeks` | `usize` | 必須 | 一度に整数を決める週数（1以上）。整数で計画する週数以上なら、全期間を一度に解く |
+| `fixed_weeks` | `usize` | `window_weeks` の半分（切り上げ） | そのうち確定する週数（1以上、`window_weeks` 以下）。次の区間はこの週数だけ後から始まる |
+
+- `fixed_weeks` は `window_weeks` より小さくしてください。同じにすると区間が重ならず、次の週の需要に備えられないため、欠品が増えることがあります。
+- `milp_time_limit_secs` は全体の制限時間です。区間ごとの計算で計画が見つからなければ、残り時間で全期間を一度に解きます。
+- `highs_threads` を2以上にすると、互いに影響しない品目のまとまりを同時に解きます。
+- `run_stats.mip_gap` は、整数の条件を外した計画の費用との差です。実際の最適値との差は、これより小さくなります。
+- `run_stats.solver_status` は、`mip_gap` が `milp_relative_gap` 以下なら `optimal`、制限時間で打ち切った区間があれば `time_limit`、それ以外は `feasible` です。
+- `legacy_openscm_parity` とは併用できません。未知のキーは入力エラーになります。
 
 ### 2.2 制約の切り替え (`constraints`)
 
@@ -587,7 +607,7 @@
 | フィールド名 | 説明 |
 | :--- | :--- |
 | `run_id` | 実行の番号。ログと、サーバの `X-Run-Id` と同じ |
-| `solver` / `solver_status` | 使ったソルバーと、その終了状態（`optimal`、`time_limit` など） |
+| `solver` / `solver_status` | 使ったソルバーと、その終了状態（`optimal`、`time_limit`、`feasible` など） |
 | `time_limit_reached` | `milp` または `highs` を制限時間で打ち切った。計画に改善の余地がある |
 | `mip_gap` | MILP の解と理論上の最良値との差（0.01 は 1%）。LP では `null` |
 | `solves` | ソルバーを呼んだ回数 |

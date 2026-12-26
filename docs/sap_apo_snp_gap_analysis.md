@@ -4,7 +4,7 @@
 
 `scm-lp-optimizer` は、多段階の在庫収支、BOM、リードタイム、ライン能力、保管能力、安全在庫、欠品コスト、生産ロットと段取りを扱えます。SNP オプティマイザの中核にあたる部分は備わっています。
 
-需要の優先順位、供給元の配分、荷役と輸送手段、期間別の条件、有効期限、製品の後継、部分計画にも対応しています。比較した50項目の内訳は、対応 35、一部 8、なし 7 です。
+需要の優先順位、供給元の配分、荷役と輸送手段、期間別の条件、有効期限、製品の後継、部分計画にも対応しています。比較した50項目の内訳は、対応 35、一部 9、なし 6 です。
 
 残る不足は次の2つに集中しています。
 
@@ -142,7 +142,7 @@ MILP は計算を速くするため、生産量などに理論上の上限を設
 | # | SAP SNP オプティマイザ | 判定 | scm-lp-optimizer | 出典 |
 | :--- | :--- | :---: | :--- | :--- |
 | E1 | LP 解法の選択（主単体、双対単体、内点） | 対応 | 内点法と単体法を選べる。主と双対の指定はない | [Optimization-Based Planning][sap-01] |
-| [E2](https://github.com/iida-masashi/scm-lp-optimizer/issues/37) | 時間・製品・資源による分解 | なし | 全体を一度に解く | [Decomposition][sap-02] |
+| [E2](https://github.com/iida-masashi/scm-lp-optimizer/issues/37) | 時間・製品・資源による分解 | 一部 | `config.time_decomposition` で、MILP の整数を期間ごと、品目のまとまりごとに決める。利用者が製品や資源の分け方を指定する機能はない | [Decomposition][sap-02] |
 | [E3](https://github.com/iida-masashi/scm-lp-optimizer/issues/38) | 集約計画と展開 | なし | 製品・拠点の階層がない | [Aggregated Planning][sap-19] |
 | [E4](https://github.com/iida-masashi/scm-lp-optimizer/issues/39) | 週以外のバケット（日次など） | なし | 7日間隔以外は入力エラー（`graph.rs` の `assert_uniform_weekly_axis`） | [Explanation of the Optimization Results][sap-17] |
 | [E5](https://github.com/iida-masashi/scm-lp-optimizer/issues/40) | 並列処理 | 一部 | `highs_threads` で HiGHS のスレッド数を指定できる（計測した規模では安定した効果はない）。1つの計画を分割して並列に解く機能はない | [Optimization Profiles][sap-11] |
@@ -178,7 +178,7 @@ MILP は計算を速くするため、生産量などに理論上の上限を設
 | 順 | 項目 | 理由 | 変更の方向 |
 | :---: | :--- | :--- | :--- |
 | 1 | A2 代替製法、C6・C7 段取り | 業種によっては必須 | 対象業務を決めてから着手する |
-| 2 | E2 分解、E3 集約、E4 日次、E5 並列処理 | 規模や計画サイクルが決まらないと効果が分からない | 実データで計算時間を測ってから判断する |
+| 2 | E3 集約、E4 日次、E5 並列処理 | 規模や計画サイクルが決まらないと効果が分からない | 実データで計算時間を測ってから判断する |
 | 3 | C12 コストの自動生成、E8 デプロイメントのプッシュ配分、E9 PP/DS との連携 | 運用のしかたで必要な形が変わる | 計画業務の手順と連携先を決めてから着手する |
 
 ## 8. 文書の記載で確認が必要な点
