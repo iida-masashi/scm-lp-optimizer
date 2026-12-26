@@ -1159,6 +1159,9 @@ pub struct LineSkuBreakdown {
     /// A setup for the item starts this week (lines with `setup_carryover`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub setup_start: bool,
+    /// The line is an alternate line of the item (`line_eligibility`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub alternate: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

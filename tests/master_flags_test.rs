@@ -219,6 +219,35 @@ fn a_manual_line_is_left_out_with_a_warning() {
     }
 }
 
+/// The shortage shows at the DC, but the line that could help is at the plant, or further up at its supplier.
+#[test]
+fn a_manual_source_upstream_of_the_shortage_is_reported() {
+    for solver in all_solvers() {
+        let mut v = json!({
+            "config": {"solver": solver},
+            "facts": rows([facts("S", "RAW", &[0.0; 4]), facts("S", "PART", &[0.0; 4]), facts("P", "PART", &[0.0; 4]),
+                           facts("P", "A", &[0.0; 4]), facts("DC", "A", &[0.0, 0.0, 50.0, 50.0]), facts("DC", "B", &[1.0; 4])]),
+            "lines": [{"location": "S", "line_id": "S1", "max_capacity": 500.0}, {"location": "S", "line_id": "S2", "max_capacity": 500.0},
+                      {"location": "P", "line_id": "L1", "max_capacity": 10.0}, {"location": "P", "line_id": "L2", "max_capacity": 500.0}],
+            "bom": [{"target_location": "S", "parent_sku": "PART", "child_sku": "RAW", "quantity": 1.0, "line_id": "S1"},
+                    {"target_location": "P", "parent_sku": "A", "child_sku": "PART", "quantity": 1.0, "line_id": "L1"}],
+            "transport_routes": [{"from_location": "S", "to_location": "P", "sku": "PART", "transport_lt": 0},
+                                 {"from_location": "P", "to_location": "DC", "sku": "A", "transport_lt": 0}],
+            "init_inventory": [{"location": "DC", "sku": "B", "qty": 4.0}],
+            "line_eligibility": [{"location": "P", "sku": "A", "line_id": "L2", "usage": "manual"},
+                                 {"location": "S", "sku": "PART", "line_id": "S2", "usage": "manual"},
+                                 {"location": "P", "sku": "B", "line_id": "L2", "usage": "manual"}]
+        });
+        let r = run(&v);
+        // Not B: it is not short.
+        let expected = [("P".to_string(), "A".to_string()), ("S".to_string(), "PART".to_string())];
+        assert_eq!(warned(&r, "manual_source_could_help"), expected, "{solver}: {}", brief(&r));
+        assert!(r.warnings.iter().any(|w| w.code == "manual_source_could_help" && w.message.contains("DC / A")), "{solver}");
+        set(&mut v, "facts", "sales_qty", json!(1.0), |r| r["sku"] == "A");
+        assert!(warned(&run(&v), "manual_source_could_help").is_empty(), "{solver}");
+    }
+}
+
 /// `SLOW` is cheap and slow, `FAST` fast.
 fn two_routes(solver: &str) -> Value {
     json!({

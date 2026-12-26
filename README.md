@@ -327,7 +327,7 @@ CLI の `--objective` は入力 JSON の `config.profit_maximization` より優�
 | `facts` | `Array` | 入力された `facts` 全行に対し、最適化後の `production_qty`（生産入庫量）、`replenishment_qty`（補充入庫量）、`production_request`（製造着手指示量）、`replenishment_request`（補充出荷指示量）、`order_release_qty`（外部発注指示量）を反映した完全な計画テーブル。 |
 | `edits` | `Array` | 入力時の `facts` から値が変化したセルのみを抽出した差分リスト。呼び出し側システム（DBやUI）での差分更新（Delta Update）に利用できます。 |
 | `warnings` | `Array` | モデル警告（`code` / `location` / `sku` / `week` / `message`）。`code` の一覧は [データ辞書](docs/data_dictionary.md#4-出力ルート構造-optimizeresponsepayload) を参照。 |
-| `alt_line_usage` | `Array` | 代替ラインへの割当内訳（計画列には保存されない）。 |
+| `alt_line_usage` | `Array` | 代替ラインへの割当内訳（ロットに丸める前。計画列には保存されない）。最終計画の内訳は `line_utilizations` にある。 |
 | `cost_summary` | `Object` | 総コストと種別ごとの内訳。ソルバーの解（`solver_solution`）と最終計画（`final_plan`）の両方。項目は [データ辞書](docs/data_dictionary.md#41-総コストと内訳-cost_summary) を参照。 |
 | `capacity_deviations` | `Array` | 能力の拡張（残業など）、保管能力の超過、最低稼働の未達。ライン・拠点と週ごとの量と費用。 |
 | `demand_fulfillment` / `handling_loads` / `vehicle_usage` / `sourcing_shares` / `substitution_flows` | `Array` | 需要区分別の充足、荷役量、輸送手段の台数、供給元ごとの割合、品目の代替。 |
@@ -425,17 +425,17 @@ GitHub へのプルリクエストと `master` への反映のたびに、HiGHS 
 cargo run --release --bin scm-lp-server
 ```
 
-ブラウザで **`http://localhost:8080/`** を開くと、サンプルシナリオまたは任意の JSON ファイルを読み込んで最適化を実行します。次の4画面を使えます。ヘッダーで目的関数（コスト最小化 / 利益最大化）とソルバー（LP / MILP）を選べます：
+ブラウザで **`http://localhost:8080/`** を開くと、サンプルシナリオまたは任意の JSON ファイルを読み込んで最適化を実行します。次の4画面を使えます。ヘッダーで目的関数（コスト最小化 / 利益最大化）とソルバー（LP / LP 単体法 / MILP）を選べます：
 1. **画面1：全体ダッシュボード**（生産工場ライン別・週別稼働率、拠点間輸送フロー、サプライヤー発注量、欠品サマリ）
 2. **画面2：SKUレベル PSI 明細ビュー**（拠点×品目フィルタ・差分ハイライト付きの週次 PSI マトリクス）
 3. **画面3：AI 要因診断・自然言語 Q&A コンソール**（「なぜ欠品が発生するのか？」等の自然言語質問に対する数理因果トレース & Gemini 連携回答）
-4. **画面4：データ入力**（マスタ 12 表・トランザクション 11 表を表形式で追加・編集・削除）
+4. **画面4：データ入力**（マスタ 13 表・トランザクション 11 表を表形式で追加・編集・削除）
 
 画面4の使い方:
 * 入力内容はブラウザ（`localStorage`）に自動保存されます。サーバーには保存しません。再読込すると保存データを自動で読み込みます。保存できるのは1件だけで、サンプルシナリオを選んでから編集すると上書きされます。ブラウザのデータを消した場合も失われるので、残したいデータは JSON 保存してください。
 * 表ごとに CSV を読込・出力できます。列名は `templates/csv/` と同じです。読込は表全体を置き換えます。
 * 「新規（空データ）」で白紙から作成できます。`*` は必須列、`(利益)` は利益最大化だけで使う列です。
-* `config` と `backorder_skus` は「入力JSON編集」で変更します。
+* `planning_scope`、`backorder_skus` と、目的関数・ソルバー以外の `config` は「入力JSON編集」で変更します。
 
 ### 9.4 CLI モードでの実行 (`scm-lp-cli`)
 
@@ -475,7 +475,7 @@ python templates/csv_to_json.py \
   --output response_from_csv.json
 ```
 
-`templates/csv/` には以下の24ファイルが用意されています：
+`templates/csv/` には以下の25ファイルが用意されています：
 * [`config.json`](templates/csv/config.json): ソルバー設定パラメータ
 * [`facts.csv`](templates/csv/facts.csv): 週次販売需要・計画テーブル
 * [`item_locations.csv`](templates/csv/item_locations.csv): 拠点×品目マスタ（LT・ロット・単価・原価・販売変動費・調達可否）

@@ -113,6 +113,17 @@ pub(super) fn plan_columns(model: &LpModel, lp: &FormulatedLp, x: &[f64], post: 
     plan
 }
 
+/// Final production on alternate lines: `(edge, week) -> qty`, without noise.
+pub fn alternate_production(model: &LpModel, lp: &FormulatedLp, x: &[f64], post: &PostprocessOutput) -> HashMap<(usize, usize), f64> {
+    let Some(base) = lp.pa_base else { return HashMap::new() };
+    let plan = plan_columns(model, lp, x, post);
+    (0..model.alt_line_edges.len())
+        .flat_map(|e| (0..model.t_len).map(move |t| (e, t)))
+        .map(|(e, t)| ((e, t), plan.production[base + e * model.t_len + t]))
+        .filter(|&(_, qty)| qty > 1e-4)
+        .collect()
+}
+
 /// `production` with the setup binaries that it needs.
 fn with_setups(model: &LpModel, lp: &FormulatedLp, post: &PostprocessOutput, production: &[f64]) -> Vec<f64> {
     let t_len = model.t_len;

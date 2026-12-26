@@ -325,7 +325,8 @@ fn assemble_response(
     let post = extract_postprocess_output(x, Some(lp), model, req);
     warnings.extend(post.warnings.iter().cloned());
 
-    let line_utilizations = compute_line_utilizations(&post.prod_raw, &post.runs, model, req, &solved.bottlenecks);
+    let alternate = analytics::alternate_production(model, lp, x, &post);
+    let line_utilizations = compute_line_utilizations(&post.prod_raw, &alternate, &post.runs, model, req, &solved.bottlenecks);
     let transport_flows = compute_transport_flows(&post.ship_out, &post.lanes, x, lp, model, req);
     let plan = analytics::PlanView::new(model, lp, x, &post);
     let (sku_psi_details, segments) = analytics::compute_psi_and_segments(&plan, req);

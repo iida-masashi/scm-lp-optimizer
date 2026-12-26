@@ -25,13 +25,14 @@
         <option value="multi_plant_quota">シナリオ3: 2工場・2DC クォータ配分＆多段階BOMケース</option>
       </select>
       <label style="font-size:11.5px; color:#a1a1aa; font-weight:600;">目的関数:</label>
-      <select id="objectiveSelect" title="コスト最小化 / 利益最大化 (config.profit_maximization)">
+      <select id="objectiveSelect" onchange="applySelectors()" title="コスト最小化 / 利益最大化 (config.profit_maximization)">
         <option value="cost">コスト最小化</option>
         <option value="profit">利益最大化</option>
       </select>
       <label style="font-size:11.5px; color:#a1a1aa; font-weight:600;">ソルバー:</label>
-      <select id="solverSelect" title="LP: 高速・双対値あり / MILP: ロット整数・セットアップを厳密に扱う(HiGHS)">
+      <select id="solverSelect" onchange="applySelectors()" title="LP: 高速・双対値あり / 単体法: openSCM と同じ頂点解・双対値あり(HiGHS) / MILP: ロット整数・セットアップを厳密に扱う(HiGHS)">
         <option value="lp">LP (Clarabel)</option>
+        <option value="highs">LP 単体法 (HiGHS)</option>
         <option value="milp">MILP (HiGHS)</option>
       </select>
       <button class="btn btn-outline" onclick="toggleJsonDrawer()">入力JSON編集 / 読込</button>
@@ -53,7 +54,7 @@
         <button class="btn btn-sm btn-outline" onclick="toggleJsonDrawer()">閉じる</button>
       </div>
     </div>
-    <textarea id="requestJsonArea" rows="12" style="width:100%; font-family:Consolas, monospace; font-size:12px;"></textarea>
+    <textarea id="requestJsonArea" onchange="syncEditedJson()" rows="12" style="width:100%; font-family:Consolas, monospace; font-size:12px;"></textarea>
   </div>
 
   <!-- 3 Screen Navigation Tabs -->

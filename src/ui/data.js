@@ -80,8 +80,33 @@ let dataPage = 0;
 
 function syncSelectors(req) {
   const cfg = req.config || {};
-  document.getElementById('solverSelect').value = cfg.solver || 'lp';
+  // Like the server: any case, and `lp` for a value it does not know.
+  const solver = String(cfg.solver || '').toLowerCase();
+  document.getElementById('solverSelect').value = ['lp', 'highs', 'milp'].includes(solver) ? solver : 'lp';
   document.getElementById('objectiveSelect').value = cfg.profit_maximization ? 'profit' : 'cost';
+}
+
+function readSelectors(req) {
+  req.config = req.config || {};
+  req.config.solver = document.getElementById('solverSelect').value;
+  req.config.profit_maximization = document.getElementById('objectiveSelect').value === 'profit';
+}
+
+// Keep the JSON and the two selectors the same, whichever the user changes. Broken JSON is reported on running.
+function applySelectors() {
+  const area = document.getElementById('requestJsonArea');
+  try {
+    const req = JSON.parse(area.value);
+    readSelectors(req);
+    currentRequest = req;
+    area.value = JSON.stringify(req, null, 2);
+  } catch (e) { /* still being edited */ }
+}
+
+function syncEditedJson() {
+  try {
+    syncSelectors(JSON.parse(document.getElementById('requestJsonArea').value));
+  } catch (e) { /* still being edited */ }
 }
 
 function renderWarnings() {
