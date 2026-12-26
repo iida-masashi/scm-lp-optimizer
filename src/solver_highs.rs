@@ -171,7 +171,7 @@ impl<'a> HighsRun<'a> {
             return Err(OptimizerError::Cancelled);
         }
         let solved = solved.map_err(|e| OptimizerError::SolverError {
-            message: "ソルバーがこの問題を解けませんでした。".into(),
+            message: "ソルバーがこの問題を解けませんでした。制限時間（milp_time_limit_secs）を長くすると解けることがあります。".into(),
             status: 4,
             solver_message: format!("HiGHS {e:?}"),
         })?;
