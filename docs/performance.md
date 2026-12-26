@@ -49,6 +49,8 @@ cargo run --release --example benchmark -- --items 60 --plants 3 --dcs 6 --weeks
 
 small のように一度に解ける規模では、分けずに解く方が良い計画になります。
 
+medium では `highs_threads` を2以上にしてください。`1` では400秒で最後まで解けず、一度に解いた場合と同じ計画（費用 127,915,767）になりました。
+
 ## 2. 優先順位で解くときの時間
 
 `demand_priority: strict` と、`deployment_rule` が `proportional` / `priority` のデプロイメントは、優先順位の段階ごとに解きます。`highs` は前の段階の解から続けて解きます。`milp` は前の段階の解を初期解にします。`lp` は毎回最初から解きます。
