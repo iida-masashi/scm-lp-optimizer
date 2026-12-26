@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::schema::SolverConfig;
 
 use super::lp::{FormulatedLp, SparseRow};
+use super::recipes::merged;
 use super::{var_idx, AltLineEdge, LpModel, SLOT_I, SLOT_P, SLOT_SS};
 
 /// Rows of the capacity constraints (index into `ub_rows`), by what they limit.
@@ -33,7 +34,7 @@ pub(super) fn add_capacity_rows(model: &LpModel, lp: &mut FormulatedLp) -> Capac
     rows
 }
 
-/// Producible pairs grouped by their primary line, in `all_pairs` insertion order.
+/// Makers grouped by their line, in `all_pairs` insertion order with the further recipes last.
 struct ProductionGroups {
     lines: Vec<((String, String), Vec<usize>)>,
     /// Locations that have at least one producible pair without a line.
@@ -44,11 +45,9 @@ fn production_groups(model: &LpModel) -> ProductionGroups {
     let mut line_order: Vec<(String, String)> = Vec::new();
     let mut line_to_pairs: HashMap<(String, String), Vec<usize>> = HashMap::new();
     let mut unassigned_locations: Vec<String> = Vec::new();
-    for (p, pair) in model.all_pairs.iter().enumerate() {
-        if !pair.can_produce {
-            continue;
-        }
-        if let Some(line) = model.lookups.sku_to_line.get(&model.key(p)) {
+    for p in model.all_makers() {
+        let pair = &model.all_pairs[model.maker_pair(p)];
+        if let Some(line) = model.maker_line(p) {
             let lk = (pair.location.clone(), line.clone());
             if !line_to_pairs.contains_key(&lk) {
                 line_order.push(lk.clone());
@@ -82,19 +81,20 @@ fn push_line_capacity_rows(
         rows.line_time_based.insert((loc.clone(), line.clone()), use_time_based);
         for t in 0..t_len {
             let w = &model.weeks[t];
+            let load = |per_unit: &dyn Fn(usize) -> f64| {
+                let of = |&p: &usize| model.maker_terms(p, t).into_iter().map(move |(col, v)| (col, v * per_unit(p)));
+                merged(pairs.iter().flat_map(of).collect())
+            };
             rows.line.insert((loc.clone(), line.clone(), t), lp.ub_rows.len());
             let row = if use_time_based {
                 SparseRow {
-                    terms: pairs
-                        .iter()
-                        .map(|&p| (var_idx(p, t, SLOT_P, t_len), model.hours_per_unit(p, t).unwrap_or(1.0)))
-                        .collect(),
+                    terms: load(&|p| model.hours_per_unit(p, t).unwrap_or(1.0)),
                     rhs: model.line_hours_at(loc, line, t),
                     bottleneck_desc: Some(format!("Line Time Capacity at {loc} ({line}) in Week {w}")),
                 }
             } else {
                 SparseRow {
-                    terms: pairs.iter().map(|&p| (var_idx(p, t, SLOT_P, t_len), 1.0)).collect(),
+                    terms: load(&|_| 1.0),
                     rhs: model.line_cap_at(loc, line, t),
                     bottleneck_desc: Some(format!("Line Qty Capacity at {loc} ({line}) in Week {w}")),
                 }
@@ -212,7 +212,7 @@ pub(super) fn add_alt_line_vars(model: &LpModel, cfg: &SolverConfig, rows: &mut 
     for (e_idx, e) in model.alt_line_edges.iter().enumerate() {
         let extra = cfg.cost_weights.production * alt_line_extra_cost(model, cfg, e);
         for t in 0..t_len {
-            if model.is_protected(e.p, t, false) || model.production_blocked(e.p, t) {
+            if model.is_protected(e.p, t, false) || model.maker_blocked(e.p, t) {
                 lp.bounds[base + e_idx * t_len + t] = (0.0, 0.0);
             }
             lp.c[base + e_idx * t_len + t] = extra;

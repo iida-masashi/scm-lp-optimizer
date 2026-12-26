@@ -11,6 +11,7 @@ use super::demand::add_demand_columns;
 use super::limits::add_limits;
 use super::logistics::add_logistics;
 use super::lp::FormulatedLp;
+use super::recipes;
 use super::objective::{add_plan_stability_vars, add_terminal_value_vars, build_objective, unit_costs};
 use super::routes::{add_network_design_vars, uses_network_design};
 use super::soft::add_soft_limits;
@@ -34,9 +35,11 @@ pub fn formulate_lp(model: &LpModel, cfg: &SolverConfig) -> FormulatedLp {
         ..Default::default()
     };
     let units = unit_costs(model, cfg);
+    recipes::add_columns(model, cfg, &mut lp);
 
     let mut capacity = add_capacity_rows(model, &mut lp);
     add_alt_line_vars(model, cfg, &mut capacity, &mut lp);
+    recipes::add_rows(model, &mut lp);
     if use_network_design {
         add_network_design_vars(model, cfg.cost_weights.transport, &mut lp);
     }
@@ -196,5 +199,10 @@ pub fn apply_relax_firm(model: &LpModel, cfg: &SolverConfig, lp: &mut Formulated
             continue;
         }
         patch(var_idx(p, t, SLOT_E, t_len));
+    }
+    for m in model.n..model.maker_count() {
+        for t in (0..t_len).filter(|&t| model.production_is_firm(m, t) && !f.production.contains(&(model.maker_pair(m), t))) {
+            lp.bounds[model.recipe_col(m, t)].0 = 0.0;
+        }
     }
 }

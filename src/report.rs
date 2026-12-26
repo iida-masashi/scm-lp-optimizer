@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::lp_model::{var_idx, FormulatedLp, LpModel, SLOT_E, SLOT_P, SLOT_R};
 use crate::lp_model::options::is_manual;
-use crate::schema::{AltLineUsageRow, ModelWarning, OptimizeRequestPayload, SkuPsiDetailRow};
+use crate::schema::{AltLineUsageRow, ModelWarning, OptimizeRequestPayload, RecipeProductionRow, SkuPsiDetailRow};
 
 fn warning(code: &str, message: &str) -> ModelWarning {
     ModelWarning {
@@ -17,12 +17,18 @@ fn warning(code: &str, message: &str) -> ModelWarning {
 }
 
 /// Warnings that a part of the solution lives only in a side table, not in the facts columns.
-pub fn persistence_warnings(model: &LpModel, alt_line_usage: &[AltLineUsageRow]) -> Vec<ModelWarning> {
+pub fn persistence_warnings(model: &LpModel, alt_line_usage: &[AltLineUsageRow], recipes_used: bool) -> Vec<ModelWarning> {
     let mut out = Vec::new();
     if !model.dynamic_transport_edges.is_empty() {
         out.push(warning(
             "lane_split_not_persisted",
             "複数経路の出荷内訳は計画列に保存されません。内訳は transport_flows を参照してください。",
+        ));
+    }
+    if recipes_used {
+        out.push(warning(
+            "recipe_split_not_persisted",
+            "追加の製法で作る数量は計画列に保存されません。内訳は recipe_production を参照し、確定した週の分は次の計画の firm_recipe_production に渡してください。",
         ));
     }
     if !alt_line_usage.is_empty() {
@@ -46,6 +52,9 @@ pub fn manual_source_warnings(model: &LpModel, req: &OptimizeRequestPayload, psi
         if made_on != Some(&e.line_id) {
             sources.entry((&e.location, &e.sku)).or_default().push(format!("ライン {}", e.line_id));
         }
+    }
+    for r in req.recipes.iter().filter(|r| is_manual(r.usage)) {
+        sources.entry((&r.location, &r.sku)).or_default().push(format!("製法 {}", r.recipe_id));
     }
     if sources.is_empty() {
         return Vec::new();
@@ -164,6 +173,28 @@ pub fn alt_line_usage_rows(model: &LpModel, lp: &FormulatedLp, x: &[f64]) -> Vec
                     alt_line: e.alt_line.clone(),
                     week_start: model.weeks[t].clone(),
                     qty: (q * 10000.0).round() / 10000.0,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Production of the further recipes in the final plan.
+pub fn recipe_production_rows(model: &LpModel, prod_raw: &HashMap<(usize, usize), i64>) -> Vec<RecipeProductionRow> {
+    let mut out = Vec::new();
+    for m in model.n..model.maker_count() {
+        let (Some(recipe), pair) = (model.recipe(m), &model.all_pairs[model.maker_pair(m)]) else { continue };
+        for (t, week) in model.weeks.iter().enumerate() {
+            let qty = prod_raw.get(&(m, t)).copied().unwrap_or(0);
+            if qty > 0 {
+                out.push(RecipeProductionRow {
+                    location: pair.location.clone(),
+                    sku: pair.sku.clone(),
+                    recipe_id: recipe.id.clone(),
+                    week_start: week.clone(),
+                    qty,
+                    line_id: recipe.line.clone(),
                 });
             }
         }

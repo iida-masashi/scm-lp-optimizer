@@ -6,6 +6,7 @@ use crate::lookups::{apply_lot_sizing, round_down_to_lot};
 use crate::lp_model::{var_idx, LpModel, SLOT_E, SLOT_P, SLOT_R};
 use crate::schema::ModelWarning;
 
+use super::makers::round_recipes;
 use super::PairWeekKey;
 
 /// Round the LP's continuous P/R/E variables UP to their lot sizes (`solver._round_lp_solution`).
@@ -32,7 +33,11 @@ pub fn round_lp_solution(
             let (r_min, r_lot) = model.procurement_lots(p, t);
             let prod = model.plan_value(x[var_idx(p, t, SLOT_P, t_len)]);
             let ext = model.plan_value(x[var_idx(p, t, SLOT_E, t_len)]);
-            prod_raw.insert((p, t), apply_lot_sizing(prod, p_min, p_lot));
+            if model.recipes_of(p).is_empty() {
+                prod_raw.insert((p, t), apply_lot_sizing(prod, p_min, p_lot));
+            } else {
+                round_recipes(x, model, p, t, &mut prod_raw);
+            }
             let fixed = model.freeze.orders.get(&(p, t)).copied();
             release_out.insert((p, t), fixed.unwrap_or_else(|| apply_lot_sizing(ext, r_min, r_lot)));
         }
@@ -117,6 +122,7 @@ pub(super) fn restore_firmed_cells(
     for &(p, t) in &model.protected_p {
         let q = model.fact(p, t).map(|r| r.production_qty).unwrap_or(0);
         prod_raw.insert((p, t), q);
+        prod_raw.extend(model.recipes_of(p).iter().map(|&m| ((m, t), model.recipe_firm(m, t))));
     }
     let mut restore_r: Vec<(usize, usize)> = model.protected_r.iter().copied().collect();
     restore_r.extend(model.firm_purchase.keys().copied());

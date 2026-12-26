@@ -56,7 +56,7 @@ pub struct FormulatedLp {
     pub stability_base: Option<usize>,
     /// `(pair, column)` of the terminal inventory value `V`.
     pub terminal_cols: Vec<(usize, usize)>,
-    /// `(pair, week, column)` of the setup binaries that carry a setup cost (MILP).
+    /// `(maker, week, column)` of the setup binaries that carry a setup cost (MILP).
     pub setup_cols: Vec<(usize, usize, usize)>,
     /// `config.cost_weights.setup` for the MILP's setup binaries.
     pub setup_weight: f64,
@@ -69,6 +69,8 @@ pub struct FormulatedLp {
     pub integer_cells: Vec<(usize, usize)>,
     /// `(column, week, pair)` of every quantity made, moved (by destination) or bought (MILP).
     pub flow_cells: Vec<(usize, usize, usize)>,
+    /// `(column, week, pair)` of what the standard recipe makes, for items with further recipes (MILP).
+    pub standard_cols: Vec<(usize, usize, usize)>,
     /// `(week, pair, [stock at its end, shortage, safety stock missed])` (MILP).
     pub stock_cells: Vec<(usize, usize, [usize; 3])>,
     /// Setup binaries per line, for items that also run on alternate lines (MILP).

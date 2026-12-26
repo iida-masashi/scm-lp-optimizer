@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::lp_model::carryover::setup_capacity;
 use crate::lp_model::soft::units_per_capacity;
 use crate::lookups::round_down_to_lot;
-use crate::lp_model::{var_idx, FormulatedLp, LpModel, SLOT_P};
+use crate::lp_model::{FormulatedLp, LpModel};
 
+use super::makers::{made, set_made};
 use super::PairWeekKey;
 
 /// `(location, line, week) -> quantity already loaded`, so spillover sees what is left.
@@ -59,11 +60,11 @@ impl LpUse {
             }
         }
         if !model.demand_model.segments.is_empty() {
-            for p in (0..model.n).filter(|&p| model.all_pairs[p].can_produce) {
+            for p in model.all_makers() {
                 for t in 0..model.t_len {
                     let elsewhere: f64 = out.alternate.get(&(p, t)).into_iter().flatten().map(|a| a.1).sum();
                     let (moq, lot) = model.production_lots(p, t);
-                    let made = x[var_idx(p, t, SLOT_P, model.t_len)] - elsewhere;
+                    let made = model.maker_terms(p, t).into_iter().map(|(col, v)| v * x[col]).sum::<f64>() - elsewhere;
                     out.keep.insert((p, t), round_down_to_lot(made, moq, lot, 1e-2));
                 }
             }
@@ -106,12 +107,10 @@ pub(super) fn clip_with_lp_use(prod_raw: &mut HashMap<PairWeekKey, i64>, model: 
     let mut loc_producible: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut loc_has_unassigned: BTreeSet<String> = BTreeSet::new();
 
-    for (p, pair) in model.all_pairs.iter().enumerate() {
-        if !pair.can_produce {
-            continue;
-        }
+    for p in model.all_makers() {
+        let pair = &model.all_pairs[model.maker_pair(p)];
         loc_producible.entry(pair.location.clone()).or_default().push(p);
-        if let Some(line) = model.lookups.sku_to_line.get(&model.key(p)) {
+        if let Some(line) = model.maker_line(p) {
             line_pairs
                 .entry((pair.location.clone(), line.clone()))
                 .or_default()
@@ -145,7 +144,7 @@ pub(super) fn clip_with_lp_use(prod_raw: &mut HashMap<PairWeekKey, i64>, model: 
     }
 }
 
-/// Pairs sharing one capacity (a line, or a location when `line` is empty).
+/// Makers sharing one capacity (a line, or a location when `line` is empty).
 struct Group<'a> {
     loc: &'a str,
     line: &'a str,
@@ -202,10 +201,10 @@ fn clip_group(
     let pairs = group.pairs;
     let has_alt = pairs.iter().any(|&p| eligible_lines(model, p).is_some());
     for t in 0..model.t_len {
-        let qty_of = |prod_raw: &HashMap<PairWeekKey, i64>, p: usize| *prod_raw.get(&(p, t)).unwrap_or(&0);
+        let qty_of = |prod_raw: &HashMap<PairWeekKey, i64>, p: usize| made(model, prod_raw, p, t);
         let ukey = (group.loc.to_string(), group.line.to_string(), t);
         let total: i64 = pairs.iter().map(|&p| qty_of(prod_raw, p)).sum();
-        let is_fixed = |p: &usize| model.protected_p.contains(&(*p, t));
+        let is_fixed = |p: &usize| model.production_is_firm(*p, t);
         let fixed_qty: i64 = pairs.iter().filter(|p| is_fixed(p)).map(|&p| qty_of(prod_raw, p)).sum();
 
         let per_unit: HashMap<usize, f64> = match mode {
@@ -252,7 +251,7 @@ fn clip_group(
             let fits = free.fits(p).max(keep(p).min(remaining.fits(p)));
             let alt_extra = if has_alt { alt_eff_cap(model, load, p, group.line, t, lp_use) as i64 } else { 0 };
             let clipped = clip_with_lot_and_moq(cur, fits + alt_extra, moq, lot);
-            prod_raw.insert((p, t), clipped);
+            set_made(model, prod_raw, p, t, clipped);
             // What the LP makes on alternate lines stays there, so the primary line keeps its room for
             // the items that have no other.
             let planned = if has_alt { consume_planned_alt(model, load, p, t, clipped as f64, lp_use) } else { 0.0 };
@@ -283,7 +282,8 @@ fn lot_info_of(model: &LpModel, p: usize, t: usize) -> (i64, i64) {
 }
 
 fn eligible_lines(model: &LpModel, p: usize) -> Option<&Vec<(String, f64)>> {
-    model.lookups.line_eligibility_map.get(&model.key(p))
+    // Only the standard recipe has alternate lines.
+    (p < model.n).then(|| model.lookups.line_eligibility_map.get(&model.key(p))).flatten()
 }
 
 /// Descending margin, then descending quantity, then pair index.
@@ -293,11 +293,12 @@ fn sort_pairs_by_margin(
     pairs: &[usize],
     t: usize,
 ) -> Vec<usize> {
-    let margin = |p: usize| -> f64 { *model.lookups.margin_map.get(&model.key(p)).unwrap_or(&0.0) };
+    let margin = |p: usize| -> f64 {
+        model.lookups.margin_map.get(&model.key(model.maker_pair(p))).copied().unwrap_or(0.0) - model.recipe_extra(p)
+    };
     let mut ordered: Vec<usize> = pairs.to_vec();
     ordered.sort_by(|&pa, &pb| {
-        let qa = *prod_raw.get(&(pa, t)).unwrap_or(&0);
-        let qb = *prod_raw.get(&(pb, t)).unwrap_or(&0);
+        let (qa, qb) = (made(model, prod_raw, pa, t), made(model, prod_raw, pb, t));
         margin(pb)
             .partial_cmp(&margin(pa))
             .unwrap_or(std::cmp::Ordering::Equal)

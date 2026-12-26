@@ -12,7 +12,7 @@ use crate::schema::{OptimizeRequestPayload, OptimizerError};
 
 use super::lp::{FormulatedLp, SparseRow};
 use super::objective::ObjectiveCoeffs;
-use super::{var_idx, LpModel, SLOT_P, SLOT_U};
+use super::{var_idx, LpModel, SLOT_U};
 
 /// `used` covers demand of `demand` in the weeks `start..end`.
 #[derive(Debug, Clone)]
@@ -209,7 +209,7 @@ pub(super) fn add_columns(model: &LpModel, k: &ObjectiveCoeffs, lp: &mut Formula
             terms.extend(sub.edges.iter().enumerate().filter(|(_, e)| e.used == p)
                 .filter_map(|(i, e)| lp.soft.substituted.get(&(i, t)).map(|&c| (c, -e.ratio))));
             for (parent, tp, qty) in model.bom_draws(p, t) {
-                terms.push((var_idx(parent, tp, SLOT_P, t_len), -qty));
+                terms.extend(model.maker_terms(parent, tp).into_iter().map(|(col, v)| (col, -qty * v)));
             }
             if backorder && t > 0 {
                 terms.push((var_idx(p, t - 1, SLOT_U, t_len), -1.0));

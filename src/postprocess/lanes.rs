@@ -78,7 +78,7 @@ impl Lanes {
                 let firm = model.protected_r.contains(&(dst, td)) || model.firm_purchase.contains_key(&(dst, td));
                 let qtys = if has_lots && !firm {
                     let lots: Vec<(i64, i64)> = edges.iter().map(|&e| model.route_lots(e, td)).collect();
-                    round_lanes_to_lots(&flows, &lots, &owed, model.zero_tol)
+                    round_parts_to_lots(&flows, &lots, &owed, model.zero_tol)
                 } else if flows.iter().sum::<f64>() > 0.0 {
                     split_by_weight(total, &flows)
                 } else {
@@ -174,7 +174,7 @@ impl Lanes {
     /// that also links every lane's source to its destination.
     pub(crate) fn consumer_first_order(&self, model: &LpModel) -> Vec<usize> {
         if self.lane_dsts.is_empty() {
-            return supplier_to_consumer_order(model.n, &model.bom_consumers, &model.transport_consumers);
+            return supplier_to_consumer_order(model.n, &model.all_bom_consumers(), &model.transport_consumers);
         }
         let mut consumers = model.transport_consumers.clone();
         for &(src, dst, lt, _) in &model.transport_edges {
@@ -185,7 +185,7 @@ impl Lanes {
                 }
             }
         }
-        supplier_to_consumer_order(model.n, &model.bom_consumers, &consumers)
+        supplier_to_consumer_order(model.n, &model.all_bom_consumers(), &consumers)
     }
 
     /// Supplier `p` ships on at least one leg.
@@ -200,11 +200,11 @@ impl Lanes {
     }
 }
 
-/// Whole-lot shipments per lane that together cover the LP arrivals: every lane is rounded down,
+/// Whole-lot shipments per lane (or production per recipe) that together cover the LP quantity: every lane is rounded down,
 /// then lanes with a remainder are rounded up until the total is covered, the one furthest behind
 /// its LP quantity first. `owed` is what each lane fell behind in earlier weeks, so that shares
 /// smaller than a lot alternate between the routes instead of always using the same one.
-fn round_lanes_to_lots(flows: &[f64], lots: &[(i64, i64)], owed: &[f64], tol: f64) -> Vec<i64> {
+pub(super) fn round_parts_to_lots(flows: &[f64], lots: &[(i64, i64)], owed: &[f64], tol: f64) -> Vec<i64> {
     let need: f64 = flows.iter().sum();
     let mut out: Vec<i64> =
         flows.iter().zip(lots).map(|(&f, &(moq, lot))| round_down_to_lot(f, moq, lot, tol)).collect();

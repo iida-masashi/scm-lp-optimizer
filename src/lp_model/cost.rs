@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::graph::supplier_to_consumer_order;
 use crate::lookups::MasterLookups;
-use crate::schema::{ModelWarning, SolverConfig};
+use crate::schema::{CostWeights, ModelWarning, SolverConfig};
 
 use super::route_unit_cost;
 use super::LpModel;
@@ -308,24 +308,24 @@ pub fn compute_pair_cost(model: &LpModel, p: usize, cfg: &SolverConfig, max_prio
 
 /// `compute_supply_unit_costs`: cheapest unit cost to make/ship/buy each pair (suppliers first).
 pub fn compute_supply_unit_costs(model: &LpModel, costs: &[PairCost]) -> Vec<f64> {
-    weighted_supply_unit_costs(model, costs, 1.0)
+    weighted_supply_unit_costs(model, costs, CostWeights::default())
 }
 
-/// [`compute_supply_unit_costs`] with the route costs multiplied by `transport_weight`.
-pub(crate) fn weighted_supply_unit_costs(model: &LpModel, costs: &[PairCost], transport_weight: f64) -> Vec<f64> {
+/// [`compute_supply_unit_costs`] of `costs` that are weighted by `w`.
+pub(crate) fn weighted_supply_unit_costs(model: &LpModel, costs: &[PairCost], w: CostWeights) -> Vec<f64> {
     let n = model.n;
-    let mut order = supplier_to_consumer_order(n, &model.bom_consumers, &model.transport_consumers);
+    let mut order = supplier_to_consumer_order(n, &model.all_bom_consumers(), &model.transport_consumers);
     order.reverse();
 
     let edge_cost: HashMap<(usize, usize), f64> = model
         .transport_edges
         .iter()
-        .map(|&(s, d, _, c)| ((s, d), transport_weight * c))
+        .map(|&(s, d, _, c)| ((s, d), w.transport * c))
         .collect();
     let dynamic_dst: HashSet<usize> = model.dynamic_transport_edges.iter().map(|e| e.1).collect();
     let mut dynamic_inbound: HashMap<usize, Vec<(usize, f64)>> = HashMap::new();
     for &(s, d, _lt, c) in &model.dynamic_transport_edges {
-        dynamic_inbound.entry(d).or_default().push((s, transport_weight * c));
+        dynamic_inbound.entry(d).or_default().push((s, w.transport * c));
     }
     let mut static_inbound: HashMap<usize, Vec<(usize, f64, f64)>> = HashMap::new();
     for (&src_p, edges) in &model.transport_consumers {
@@ -357,7 +357,11 @@ pub(crate) fn weighted_supply_unit_costs(model: &LpModel, costs: &[PairCost], tr
                 .get(&p)
                 .map(|l| l.iter().map(|&(c, f)| f * v[c]).sum())
                 .unwrap_or(0.0);
-            push(costs[p].prod + mat);
+            // The standard recipe counts unless only others can ever be used.
+            if model.recipes_of(p).is_empty() || (0..model.t_len).any(|t| !model.maker_blocked(p, t)) {
+                push(costs[p].prod + mat);
+            }
+            model.recipe_unit_costs(p, costs[p].prod, w.production, &v).for_each(&mut push);
         }
         if pair.can_replenish {
             if dynamic_dst.contains(&p) {

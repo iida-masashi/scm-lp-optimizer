@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use crate::lp_model::objective::{unit_costs, ObjectiveCoeffs};
 use crate::lp_model::{FormulatedLp, LpModel};
-use crate::postprocess::{split_by_weight, Lanes, PairWeekKey, RequestLookup, Runs};
+use crate::postprocess::{made, split_by_weight, Lanes, PairWeekKey, RequestLookup, Runs};
 use crate::schema::{
     Bottleneck, ExpiredStock, LineSkuBreakdown, LineUtilizationRow, OptimizeRequestPayload, SkuPsiDetailRow,
     SubstitutionFlowRow, TransportFlowRow, TransportRouteRow,
@@ -74,7 +74,7 @@ pub fn compute_line_utilizations(
 type LineKey = (String, String);
 
 /// Lines to report (the request's lines, then lines and `DEFAULT` location pseudo-lines that
-/// producible pairs use, first-seen order) and the producible pairs on each.
+/// producible pairs use, first-seen order) and the makers on each.
 fn utilization_lines(
     model: &LpModel,
     req: &OptimizeRequestPayload,
@@ -90,11 +90,9 @@ fn utilization_lines(
         push((l.location.clone(), l.line_id.clone()));
     }
     let mut line_to_pairs: HashMap<(String, String), Vec<usize>> = HashMap::new();
-    for (p, pair) in model.all_pairs.iter().enumerate() {
-        if !pair.can_produce {
-            continue;
-        }
-        let line = model.lookups.sku_to_line.get(&model.key(p));
+    for p in model.all_makers() {
+        let pair = &model.all_pairs[model.maker_pair(p)];
+        let line = model.maker_line(p);
         if let Some(line_id) = line {
             push((pair.location.clone(), line_id.clone()));
         } else if model.lookups.location_capacity.contains_key(&pair.location) {
@@ -152,14 +150,14 @@ fn line_week_row(
     let mut items: Vec<LineItem> = Vec::new();
     for &p in pairs {
         let elsewhere = || edges().filter(|(_, edge)| edge.p == p).map(|(e, _)| made_on(e));
-        let made = *prod_raw.get(&(p, t)).unwrap_or(&0);
+        let made = made(model, prod_raw, p, t);
         let load = made as f64 - elsewhere().sum::<f64>();
         items.push(LineItem {
             p,
             qty: made - elsewhere().map(|q| q.round() as i64).sum::<i64>(),
             load,
             hours: hours_of(p, load),
-            setup_start: model.carries_setup(p, t) && runs.starts(prod_raw, p, t),
+            setup_start: model.carries_setup(p, t) && runs.starts(model, prod_raw, p, t),
             alternate: false,
         });
     }
@@ -201,12 +199,13 @@ fn line_week_row(
     let sku_breakdown = items
         .into_iter()
         .map(|i| LineSkuBreakdown {
-            sku: model.all_pairs[i.p].sku.clone(),
+            sku: model.all_pairs[model.maker_pair(i.p)].sku.clone(),
             production_qty: i.qty,
             used_hours: round2(i.hours),
             share_pct: round2(share_of(i.hours, i.load)),
             setup_start: i.setup_start,
             alternate: i.alternate,
+            recipe_id: model.recipe(i.p).map(|r| r.id.clone()),
         })
         .collect();
 

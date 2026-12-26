@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use crate::lookups::round_down_to_lot;
 use crate::lp_model::{FormulatedLp, LpModel};
 
+use super::makers::made;
 use super::PairWeekKey;
 
 /// Weeks `first..=last` in which a line is set up for `p` once, or not at all if it already was at the start
@@ -47,10 +48,10 @@ impl Runs {
         out
     }
 
-    /// The final plan needs a setup of `p` in week `t`: a run starts that makes something, or the week has
+    /// The final plan needs a setup of maker `p` in week `t`: a run starts that makes something, or the week has
     /// production outside of any run.
-    pub fn starts(&self, prod_raw: &HashMap<PairWeekKey, i64>, p: usize, t: usize) -> bool {
-        let made = |t: usize| prod_raw.get(&(p, t)).is_some_and(|&q| q > 0);
+    pub fn starts(&self, model: &LpModel, prod_raw: &HashMap<PairWeekKey, i64>, p: usize, t: usize) -> bool {
+        let made = |t: usize| made(model, prod_raw, p, t) > 0;
         match self.at.get(&(p, t)).map(|&i| &self.runs[i]) {
             Some(r) => r.set_up && r.first == t && (r.first..=r.last).any(made),
             None => made(t),

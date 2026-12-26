@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use crate::lp_model::LpModel;
 
 use super::lanes::Lanes;
+use super::makers::{made, set_made};
 use super::{PairWeekKey, Runs};
 
 /// For lot-sized production, remove whole lots while the projected ending inventory stays above
@@ -27,10 +28,13 @@ pub fn clip_excess_inventory(
             continue;
         }
         let key = model.key(p);
-        if model.lookups.production_lot_map.get(&key).map_or(1, |l| l.1) <= 1 {
+        if model.makers(p).all(|m| model.master_lots(m).1 <= 1) {
             continue;
         }
         let pair_ratio = *model.lookups.buffer_ratio_map.get(&key).unwrap_or(&default_buffer_ratio);
+        // The dearest recipe gives way first.
+        let mut makers: Vec<usize> = model.makers(p).collect();
+        makers.sort_by(|&a, &b| model.recipe_extra(b).total_cmp(&model.recipe_extra(a)));
         let mut inv = *model.lookups.init_inv_map.get(&key).unwrap_or(&0.0);
 
         for t in 0..model.t_len {
@@ -44,17 +48,22 @@ pub fn clip_excess_inventory(
             }
             let flows = WeekFlows { replen, sales, transport_out, bom_out };
 
-            let mut prod = *prod_raw.get(&(p, t)).unwrap_or(&0);
             let target = model.target_inv[p][t];
             let may_cut = !model.protected_p.contains(&(p, t))
                 && !model.limits.receipt_min.contains_key(&(p, t))
                 && !model.limits.production_min.contains_key(&(p, t))
-                && !keeps_line_busy(model, &key);
-            let (p_moq, p_lot) = model.production_lots(p, t);
-            if target > 0.0 && may_cut && p_lot > 1 {
-                prod = shave_lots(prod, inv, &flows, target * pair_ratio, p_moq, p_lot);
+                && !keeps_line_busy(model, p);
+            for m in makers.iter().copied().filter(|_| target > 0.0 && may_cut) {
+                let (p_moq, p_lot) = model.production_lots(m, t);
+                if p_lot > 1 {
+                    let own = made(model, prod_raw, m, t);
+                    let others = *prod_raw.get(&(p, t)).unwrap_or(&0) - own;
+                    let flows = WeekFlows { replen: flows.replen + others as f64, ..flows };
+                    let keep = shave_lots(own, inv, &flows, target * pair_ratio, p_moq, p_lot);
+                    set_made(model, prod_raw, m, t, keep);
+                }
             }
-            prod_raw.insert((p, t), prod);
+            let prod = *prod_raw.get(&(p, t)).unwrap_or(&0);
             inv = inv + (prod as f64) + replen - sales - transport_out - bom_out;
             if inv < 0.0 {
                 inv = 0.0;
@@ -63,10 +72,10 @@ pub fn clip_excess_inventory(
     }
 }
 
-/// The item's line has a minimum usage, so its production is not only for stock.
-fn keeps_line_busy(model: &LpModel, key: &(String, String)) -> bool {
-    let line = model.lookups.sku_to_line.get(key);
-    line.is_some_and(|l| model.soft.min_usage.contains_key(&(key.0.clone(), l.clone())))
+/// A line of the item has a minimum usage, so its production is not only for stock.
+fn keeps_line_busy(model: &LpModel, p: usize) -> bool {
+    let location = &model.all_pairs[p].location;
+    model.makers(p).filter_map(|m| model.maker_line(m)).any(|l| model.soft.min_usage.contains_key(&(location.clone(), l.clone())))
 }
 
 /// Week-`t` flows of a pair other than its own production.
@@ -123,10 +132,10 @@ pub(crate) fn bom_out_qty(
 ) -> f64 {
     let mut out = 0.0;
     for (parent_p, tp, qty) in model.bom_draws(p, t) {
-        out += qty * (*prod_raw.get(&(parent_p, tp)).unwrap_or(&0) as f64);
+        out += qty * made(model, prod_raw, parent_p, tp) as f64;
     }
     for (parent_p, tp, qty) in model.bom_fixed_draws(p, t) {
-        if runs.starts(prod_raw, parent_p, tp) {
+        if runs.starts(model, prod_raw, parent_p, tp) {
             out += qty;
         }
     }

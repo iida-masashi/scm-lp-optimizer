@@ -50,7 +50,8 @@ pub fn compute_milp_pair_ub(model: &LpModel) -> Vec<f64> {
     for (p, pair) in model.all_pairs.iter().enumerate().filter(|(_, pair)| pair.can_produce) {
         let line = |id: &String| model.soft.min_usage.get(&(pair.location.clone(), id.clone()));
         let per_hour = (0..model.t_len).filter_map(|t| model.hours_per_unit(p, t)).map(|h| 1.0 / h).fold(1.0, f64::max);
-        let primary = model.lookups.sku_to_line.get(&model.key(p)).and_then(line).map_or(0.0, |m| m.min);
+        let per_hour = model.recipes_of(p).iter().filter_map(|&m| model.hours_per_unit(m, 0)).map(|h| 1.0 / h).fold(per_hour, f64::max);
+        let primary: f64 = model.makers(p).filter_map(|m| model.maker_line(m).and_then(line)).map(|m| m.min).sum();
         let alternate: f64 = model
             .alt_line_edges
             .iter()
@@ -70,7 +71,7 @@ pub fn compute_milp_pair_ub(model: &LpModel) -> Vec<f64> {
             }
         }
     }
-    let order = supplier_to_consumer_order(n, &model.bom_consumers, &transport_consumers);
+    let order = supplier_to_consumer_order(n, &model.all_bom_consumers(), &transport_consumers);
     for src in order {
         let mut extra = 0.0;
         if let Some(edges) = model.bom_consumers.get(&src) {
@@ -80,6 +81,7 @@ pub fn compute_milp_pair_ub(model: &LpModel) -> Vec<f64> {
             }
             extra += model.bom_fixed.get(&src).map_or(0.0, |f| f.iter().sum::<f64>()) * model.t_len as f64;
         }
+        extra += further_recipe_use(model, src, &ub);
         if let Some(edges) = transport_consumers.get(&src) {
             for &(dst, _, mult) in edges {
                 let m = if has_dyn { mult.max(1.0) } else { mult };
@@ -89,6 +91,29 @@ pub fn compute_milp_pair_ub(model: &LpModel) -> Vec<f64> {
         ub[src] += extra + carryover::supply_beyond_need(model, src);
     }
     ub
+}
+
+/// What the further recipes can take of component `src` beyond the standard recipe of the same item.
+fn further_recipe_use(model: &LpModel, src: usize, ub: &[f64]) -> f64 {
+    let mut per_maker: HashMap<usize, f64> = HashMap::new();
+    let mut runs = 0.0;
+    for (m, qty, fixed) in model.recipe_uses(src) {
+        *per_maker.entry(m).or_insert(0.0) += qty;
+        runs += fixed * model.t_len as f64;
+    }
+    let mut per_item: HashMap<usize, f64> = HashMap::new();
+    for (m, qty) in per_maker {
+        let most = per_item.entry(model.maker_pair(m)).or_insert(0.0);
+        *most = most.max(qty);
+    }
+    for (&p, most) in &mut per_item {
+        // Rows with validity windows add up to more than one week can use: count only what is always taken.
+        let edges = model.bom_consumers.get(&src).into_iter().flatten().filter(|e| e.0 == p);
+        *most = (*most - if model.weekly_rates.contains_key(&p) { 0.0 } else { edges.map(|e| e.1).sum() }).max(0.0);
+    }
+    let mut items: Vec<(usize, f64)> = per_item.into_iter().collect();
+    items.sort_unstable_by_key(|i| i.0);
+    items.into_iter().map(|(p, qty)| qty * ub[p]).sum::<f64>() + runs
 }
 
 struct Builder<'a> {
@@ -155,13 +180,12 @@ impl Builder<'_> {
     }
 }
 
-/// Per-unit production upper bound in week `t` from the primary line / location capacity, used
+/// Production upper bound of maker `p` in week `t` from the primary line / location capacity, used
 /// to tighten big-M. Skipped for SKUs with alternate lines (their output is not capped by one line).
 pub(crate) fn production_capacity_ub(model: &LpModel, lp_line_mode: &HashMap<(String, String), (bool, f64, f64)>, p: usize, t: usize) -> Option<f64> {
-    let pair = &model.all_pairs[p];
-    let key = model.key(p);
+    let pair = &model.all_pairs[model.maker_pair(p)];
     let lk = &model.lookups;
-    match lk.sku_to_line.get(&key) {
+    match model.maker_line(p) {
         Some(line) => {
             let &(tb, hrs, max_cap) = lp_line_mode.get(&(pair.location.clone(), line.clone()))?;
             if tb {
@@ -191,11 +215,11 @@ pub(crate) fn production_capacity_ub(model: &LpModel, lp_line_mode: &HashMap<(St
     }
 }
 
-/// Units of `p` that overtime can add in week `t`: its line's, or all lines' of the location when
+/// Units of maker `p` that overtime can add in week `t`: its line's, or all lines' of the location when
 /// `p` has no line.
 pub(crate) fn overtime_ub(model: &LpModel, lp: &FormulatedLp, p: usize, t: usize) -> f64 {
-    let loc = &model.all_pairs[p].location;
-    let line = model.lookups.sku_to_line.get(&model.key(p));
+    let loc = &model.all_pairs[model.maker_pair(p)].location;
+    let line = model.maker_line(p);
     lp.soft
         .overtime
         .iter()
@@ -241,7 +265,9 @@ pub fn formulate_milp(model: &LpModel, mut lp: FormulatedLp) -> MilpFormulation 
     for (p, pair) in model.all_pairs.iter().enumerate() {
         let horizon_ub = pair_ub[p].max(1.0);
         if pair.can_produce {
-            add_production_structure(model, &mut b, p, horizon_ub, &line_row_idx, &line_mode, setup_weight);
+            for m in model.makers(p) {
+                add_production_structure(model, &mut b, m, horizon_ub, &line_row_idx, &line_mode, setup_weight);
+            }
         }
         if pair.can_replenish && ships_per_route(model, &b, p) {
             for &e in &model.edge_index.into[p] {
@@ -322,12 +348,14 @@ fn flow_cells(model: &LpModel, lp: &FormulatedLp) -> Vec<(usize, usize, usize)> 
     };
     let alternates = block(lp.pa_base, model.alt_line_edges.iter().map(|e| e.p).collect());
     let routes = block(lp.tr_base, model.transport_edges.iter().map(|e| e.1).collect());
-    own.chain(alternates).chain(routes).flat_map(|(first, second, p)| (0..t_len).map(move |t| (first + t * (second - first), t, p))).collect()
+    let recipes = (model.n..model.maker_count()).map(|m| (model.recipe_col(m, 0), model.recipe_col(m, 0) + 1, model.maker_pair(m)));
+    let standard = lp.standard_cols.iter().copied();
+    own.chain(alternates).chain(routes).chain(recipes).flat_map(|(first, second, p)| (0..t_len).map(move |t| (first + t * (second - first), t, p))).chain(standard).collect()
 }
 
 /// Component quantities per run: `-fixed * Y` in the component's balance row.
 fn add_fixed_material(model: &LpModel, lp: &mut FormulatedLp) {
-    if model.bom_fixed.is_empty() {
+    if model.bom_fixed.is_empty() && !model.all_makers().any(|m| model.recipe_run_material(m)) {
         return;
     }
     let runs: HashMap<(usize, usize), usize> = lp.setup_cols.iter().map(|&(p, t, y)| ((p, t), y)).collect();
@@ -376,7 +404,7 @@ fn add_line_setups(
         let mut made = match alternate {
             Some(e) => vec![(alt_col(e), 1.0)],
             None => {
-                let mut terms = vec![(var_idx(p, t, SLOT_P, model.t_len), 1.0)];
+                let mut terms = model.maker_terms(p, t);
                 terms.extend(own.iter().map(|&e| (alt_col(e), -1.0)));
                 terms
             }
@@ -389,7 +417,30 @@ fn add_line_setups(
     }
 }
 
-/// Production lots, minimum batch and setup (cost on `Y`, setup time on the primary line row).
+/// Column of what maker `p` makes in week `t`. The standard recipe of an item with others gets one of its own.
+fn production_col(model: &LpModel, b: &mut Builder<'_>, p: usize, t: usize) -> usize {
+    if p >= model.n {
+        return model.recipe_col(p, t);
+    }
+    if model.recipes_of(p).is_empty() {
+        return var_idx(p, t, SLOT_P, model.t_len);
+    }
+    let hi = if model.production_is_firm(p, t) {
+        model.firm_made(p, t) as f64
+    } else if model.maker_blocked(p, t) {
+        0.0
+    } else {
+        f64::INFINITY
+    };
+    let col = b.lp.add_col(hi, 0.0);
+    let mut terms: Vec<(usize, f64)> = model.maker_terms(p, t).into_iter().map(|(j, v)| (j, -v)).collect();
+    terms.push((col, 1.0));
+    b.eq(terms, 0.0);
+    b.lp.standard_cols.push((col, t, p));
+    col
+}
+
+/// Production lots, minimum batch and setup of maker `p` (cost on `Y`, setup time on the primary line row).
 fn add_production_structure(
     model: &LpModel,
     b: &mut Builder<'_>,
@@ -400,23 +451,22 @@ fn add_production_structure(
     setup_weight: f64,
 ) {
     let t_len = model.t_len;
-    let key = model.key(p);
-    let lk = &model.lookups;
+    let pair = model.maker_pair(p);
     let s_cost = model.setup_cost(p);
     let y_cost = s_cost * setup_weight;
-    let s_time = lk.setup_time_map.get(&key).copied().unwrap_or(0.0);
-    let fixed_material =
-        model.bom_fixed.iter().any(|(c, f)| f.iter().zip(&model.bom_consumers[c]).any(|(&q, e)| q > 0.0 && e.0 == p));
+    let s_time = model.setup_time(p);
+    let fixed_material = model.recipe_run_material(p)
+        || model.bom_fixed.iter().any(|(c, f)| f.iter().zip(&model.bom_consumers[c]).any(|(&q, e)| q > 0.0 && e.0 == p));
     let has_alt = model.alt_line_edges.iter().any(|e| e.p == p);
-    let prim_line = lk.sku_to_line.get(&key);
+    let prim_line = model.maker_line(p);
     // Weeks in which a run can go on have their own columns, see `carryover`.
     for t in (0..t_len).filter(|&t| !model.carries_setup(p, t)) {
-        b.cell = (t, p);
-        let vi = var_idx(p, t, SLOT_P, t_len);
+        b.cell = (t, pair);
+        let vi = production_col(model, b, p, t);
         let hi = b.lp.bounds[vi].1;
         let (mut p_min, p_lot) = model.production_lots(p, t);
         let setups = t < model.discrete.setups;
-        if model.protected_p.contains(&(p, t)) || !b.is_free(vi) {
+        if model.production_is_firm(p, t) || !b.is_free(vi) {
             // A committed run consumes its fixed material (and none if it has to be given up).
             if fixed_material && setups && hi > 0.0 && hi.is_finite() {
                 let y = b.add_var(0.0, 1.0, y_cost);
@@ -451,7 +501,7 @@ fn add_production_structure(
             b.lp.setup_cols.push((p, t, y));
             if s_time > 0.0 && !per_line {
                 if let Some(line) = prim_line {
-                    let lkey = (model.all_pairs[p].location.clone(), line.clone());
+                    let lkey = (model.all_pairs[pair].location.clone(), line.clone());
                     if let Some(&row) = line_row_idx.get(&(lkey.0.clone(), lkey.1.clone(), t)) {
                         let coeff = setup_time_coeff(line_mode.get(&lkey).copied(), s_time);
                         if coeff > 0.0 {

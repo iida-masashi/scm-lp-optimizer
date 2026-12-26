@@ -320,9 +320,9 @@ fn assemble_response(
         warnings.extend(report::firm_shortfall_warnings(model, x));
     }
     let alt_line_usage = report::alt_line_usage_rows(model, lp, x);
-    warnings.extend(report::persistence_warnings(model, &alt_line_usage));
-
     let post = extract_postprocess_output(x, Some(lp), model, req);
+    let recipe_production = report::recipe_production_rows(model, &post.prod_raw);
+    warnings.extend(report::persistence_warnings(model, &alt_line_usage, !recipe_production.is_empty()));
     warnings.extend(post.warnings.iter().cloned());
 
     let alternate = analytics::alternate_production(model, lp, x, &post);
@@ -364,6 +364,7 @@ fn assemble_response(
         root_causes,
         warnings,
         alt_line_usage,
+        recipe_production,
         cost_summary: Some(cost_summary),
         run_stats: None,
     }
@@ -389,6 +390,7 @@ fn empty_response(req: &OptimizeRequestPayload, t0: Instant) -> OptimizeResponse
         root_causes: Vec::new(),
         warnings: Vec::new(),
         alt_line_usage: Vec::new(),
+        recipe_production: Vec::new(),
         cost_summary: None,
         run_stats: None,
     }
