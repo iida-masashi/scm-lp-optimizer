@@ -627,7 +627,7 @@
 `firm_recipe_production`（`firm_recipe_production.csv`）: `location`、`sku`、`recipe_id`、`week_start`、`qty`（すべて必須）。
 
 - 部材は、`bom` に `recipe_id` を付けて登録します。
-- **加工費の比べ方**: 標準の製法の加工費は、品目の `cost` から部材費を引いた額に `variable_manufacturing_cost` を足した額です。`cost` がなければ、部材費を引かず `config.production_cost`（既定 5.0）に足します。追加の製法には `config.production_cost` を足しません。`cost` を使わずに `variable_manufacturing_cost` だけで比べるときは、`config.production_cost` を 0 にします。
+- **加工費の比べ方**: 標準の製法の加工費は、品目の `cost` から部材費を引いた額に `variable_manufacturing_cost` を足した額です。`cost` がなければ、部材費を引かず `config.production_cost`（既定 5.0）に足します。追加の製法にも同じ `config.production_cost` を足すので、`variable_manufacturing_cost` の差だけで比べられます。
 - **確定した生産**: 標準の製法で作るとみなします。追加の製法で作る分は `firm_recipe_production` で渡します。前回の応答の `recipe_production` をそのまま渡せます。確定していない週の行は無視します。合計が確定した生産数を超えると入力エラーです。
 - リードタイムは全製法で共通です。`line_eligibility` の代替ラインは、標準の製法だけに使います。
 - 部材の安全在庫など、在庫の目標は標準の製法の使用量で決めます。追加の製法だけで使う部材には、`safety_stock_qty` で目標を指定できます。
@@ -645,7 +645,7 @@
 | `facts` | `Vec<FactRow>` | 最適化された `production_qty`, `replenishment_qty`, `order_release_qty`, `production_request`, `replenishment_request` を書き戻した全ファクト行 |
 | `edits` | `Vec<PlanEditRow>` | 入力から変化があったセルの差分（`location`, `sku`, `week_start` と上記5数量） |
 | `bottlenecks` | `Vec<Bottleneck>` | バインドしている能力制約（`description`, `marginal_value`） |
-| `line_utilizations` | `Vec<LineUtilizationRow>` | ライン×週の稼働率、使用数量・時間、`shadow_price`、品目内訳（`setup_carryover` のラインでは、段取りを始めた週に `setup_start: true`）。能力を拡張した週は稼働率が 100% を超える。使用時間と稼働率に段取り時間は含まない。項目は 4.4 |
+| `line_utilizations` | `Vec<LineUtilizationRow>` | ライン×週の稼働率、使用数量・時間、`shadow_price`、品目内訳（`setup_carryover` のラインでは、段取りを始めた週に `setup_start: true`）。能力を拡張した週は稼働率が 100% を超える。使用時間と稼働率は段取り時間を含む。項目は 4.4 |
 | `capacity_deviations` | `Vec<CapacityDeviationRow>` | 能力の拡張（`overtime`）、保管能力の超過（`storage_overflow`）、最低稼働の未達（`min_usage_shortfall`）。拠点・ライン・週ごとの量（`qty`、単位は `unit`）と費用（`cost`） |
 | `transport_flows` | `Vec<TransportFlowRow>` | 出荷週・到着週・数量・単価・金額。着地の入荷量を、計画で使った経路に配分する（動的調達は LP の経路別輸送量、それ以外はクォータ比率。単一調達で選ばれなかった経路は 0） |
 | `sku_psi_details` | `Vec<SkuPsiDetailRow>` | 拠点×品目×週の期首・入荷・需要・出荷・期末在庫（`ending_inv`）、安全在庫、欠品。LP の在庫収支と同じ式で計算する：初期ロットの期限切れ見込みは `expired_qty` として在庫から引き、計画開始前に発注した確定購買の入荷は `procurement_in_qty` に入れる。`backorder_skus` の品目は未充足を `backlog_qty`（週末時点の受注残）として翌週へ繰り越し、`shortage_qty` も受注残と同じ値になる。`max_delay_weeks` を過ぎて納入をあきらめた量は `lost_qty`。`shortage_qty` は応答で返す最終計画の欠品、`lp_shortage_qty` はロット丸めの前の解の欠品で、欠品の週がずれることがある。最大在庫を超えた量は `excess_inventory_qty`。期限切れと代替、部分計画の列は 3.5・3.21・3.22。項目は 4.5 |
@@ -749,13 +749,16 @@
 | `location` / `line_id` / `week_start` | 拠点、ライン、週 |
 | `capacity_mode` | 稼働率の基準。`"hours"`（時間）または `"quantity"`（数量） |
 | `used_quantity` / `max_capacity_quantity` | このラインで作る数量 / 数量の能力 |
-| `used_hours` / `available_hours` | 使用時間 / 稼働可能時間 |
-| `utilization_pct` | 稼働率（%） |
+| `used_hours` / `available_hours` | 使用時間（生産と段取り） / 稼働可能時間 |
+| `setup_hours` | 使用時間のうち段取りの時間 |
+| `utilization_pct` | 稼働率（%）。段取り時間を含む |
 | `is_bottleneck` | 能力の上限に達している |
 | `shadow_price` | 能力を1単位増やしたときの目的関数の変化の大きさ |
-| `sku_breakdown` | 品目・製法別の `production_qty`、`recipe_id`（追加の製法のときだけ出力）、`used_hours`、`share_pct`（能力に占める割合）、`setup_start`、`alternate`（このラインがその品目の代替ラインなら `true`。`setup_start` と `alternate` は `true` のときだけ出力） |
+| `sku_breakdown` | 品目・製法別の `production_qty`、`recipe_id`（追加の製法のときだけ出力）、`used_hours`、`setup_hours`（段取り時間があるときだけ出力）、`share_pct`（能力に占める割合。段取り時間を含む）、`setup_start`、`alternate`（このラインがその品目の代替ラインなら `true`。`setup_start` と `alternate` は `true` のときだけ出力） |
 
 代替ラインで作る分は、主ラインではなく代替ラインの行に入ります。使用時間と稼働率は `efficiency_rate` で割り増すので、数量の基準でも `used_quantity / max_capacity_quantity` より高くなります。
+
+段取り時間は、計画が能力から引いた分だけを数えます。`milp` 以外のソルバー、確定数量の生産、`discrete_weeks.setups` より先の週では数えません。数量の基準のラインでは、段取り時間も稼働率に含めるため、`used_quantity` が上限より少なくても稼働率が 100% になることがあります。`legacy_openscm_parity: true` では、丸めの後の能力調整に段取り時間を含めないため、段取り時間を含む稼働率が 100% を超えることがあります。
 
 ### 4.5 PSI 明細 (`sku_psi_details`)
 

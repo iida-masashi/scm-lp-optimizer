@@ -1218,12 +1218,20 @@ pub struct PlanEditRow {
     pub order_release_qty: i64,
 }
 
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
+}
+
 /// Per-SKU breakdown inside a production line's weekly utilization.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LineSkuBreakdown {
     pub sku: String,
     pub production_qty: i64,
+    /// Production and setup.
     pub used_hours: f64,
+    /// Setup time in `used_hours`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub setup_hours: f64,
     pub share_pct: f64,
     /// A setup for the item starts this week (lines with `setup_carryover`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1271,7 +1279,11 @@ pub struct LineUtilizationRow {
     pub capacity_mode: String,
     pub used_quantity: i64,
     pub max_capacity_quantity: f64,
+    /// Production and setup.
     pub used_hours: f64,
+    /// Setup time in `used_hours`, where the plan takes it from the capacity.
+    #[serde(default)]
+    pub setup_hours: f64,
     pub available_hours: f64,
     pub utilization_pct: f64,
     pub is_bottleneck: bool,

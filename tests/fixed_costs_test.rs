@@ -228,3 +228,112 @@ fn random_plans_match_the_solver() {
     }
     assert!(both_lines > 0 && compared as u64 > cases / 5, "{both_lines} {compared}");
 }
+
+/// `A` and `B` in single units on line `L`, 3.05 units an hour, where a run of either takes `setup` hours.
+fn two_on_a_line(setup: f64) -> Value {
+    let mut v = case(&[100, 100]);
+    let demand = W[..2].iter().map(|w| json!({"location": "P", "sku": "B", "week_start": w, "sales_qty": 100}));
+    v["facts"].as_array_mut().unwrap().extend(demand);
+    let mut row = v["bom"][0].clone();
+    row["parent_sku"] = json!("B");
+    v["bom"].as_array_mut().unwrap().push(row);
+    (0..2).for_each(|i| v["bom"][i]["rate_per_hour"] = json!(3.05));
+    let item = |sku: &str| json!({"location": "P", "sku": sku, "setup_time_hours": setup, "min_production_qty": 10});
+    v["item_locations"][0] = item("A");
+    v["item_locations"].as_array_mut().unwrap().push(item("B"));
+    v["lines"][0] = json!({"location": "P", "line_id": "L", "max_capacity": 1000, "available_hours_per_week": 10});
+    v
+}
+
+#[test]
+fn rounding_leaves_room_for_the_setups() {
+    for (setup, most) in [(0.0, 30.0), (1.0, 27.0), (2.0, 24.0)] {
+        let resp = run(&two_on_a_line(setup));
+        for u in &resp.line_utilizations {
+            assert_eq!((u.used_quantity as f64, u.setup_hours), (most, setup), "{u:?}");
+            assert!((u.used_hours - most / 3.05 - setup).abs() < 0.01 && u.used_hours <= 10.0, "{u:?}");
+            assert!((u.utilization_pct - 10.0 * u.used_hours).abs() < 0.1, "{u:?}");
+            assert!(u.sku_breakdown.iter().all(|b| b.setup_hours == if b.production_qty > 0 { setup } else { 0.0 }), "{u:?}");
+        }
+    }
+    // The LP does not plan for setups, and the first week alone has some with `discrete_weeks`.
+    let mut v = two_on_a_line(1.0);
+    v["config"]["discrete_weeks"] = json!({"setups": 1});
+    assert_eq!(run(&v).line_utilizations.iter().map(|u| u.setup_hours).collect::<Vec<_>>(), [1.0, 0.0]);
+    v["config"]["constraints"] = json!({"production_capacity": false});
+    v["config"]["discrete_weeks"] = json!({});
+    assert!(run(&v).line_utilizations.iter().all(|u| u.setup_hours == 2.0 && u.utilization_pct > 600.0));
+    v["config"] = json!({"solver": "lp"});
+    assert!(run(&v).line_utilizations.iter().all(|u| u.setup_hours == 0.0));
+}
+
+#[test]
+fn setup_hours_with_setup_carryover() {
+    let mut v = two_on_a_line(1.0);
+    v["lines"][0]["setup_carryover"] = json!(true);
+    let resp = run(&v);
+    assert_eq!(resp.line_utilizations.iter().map(|u| u.setup_hours).collect::<Vec<_>>(), [1.0, 0.0]);
+    for u in &resp.line_utilizations {
+        assert!((u.used_hours - u.used_quantity as f64 / 3.05 - u.setup_hours).abs() < 0.01 && u.used_hours <= 10.0, "{u:?}");
+    }
+}
+
+/// Items in single units, with setups, on two lines they can share: no line is used beyond its capacity.
+#[test]
+fn random_plans_fit_the_lines_with_their_setups() {
+    let (mut with_setups, mut with_alternate) = (0, 0);
+    for seed in 0..std::env::var("FIXED_CASES").map_or(60u64, |s| s.parse().unwrap()) {
+        let mut x = seed * 7919 + 3;
+        let mut below = |n: u64| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((x >> 33) % n) as f64
+        };
+        let (by_hours, alternates, overtime) = (seed % 2 == 0, seed % 3 == 0, seed % 5 == 0);
+        let lines = ["L", "M"];
+        let rate = 2.0 + below(20) / 7.0;
+        let (mut facts, mut bom, mut items, mut eligible) = (vec![], vec![], vec![], vec![]);
+        for i in 0..4 {
+            let sku = format!("A{i}");
+            facts.extend(W.iter().map(|w| json!({"location": "P", "sku": sku, "week_start": w, "sales_qty": 5.0 + below(200) / 7.0})));
+            bom.push(json!({"target_location": "P", "parent_sku": sku, "child_sku": "R", "quantity": 1, "line_id": lines[i % 2],
+                "rate_per_hour": if by_hours { json!(rate) } else { json!(null) }}));
+            items.push(json!({"location": "P", "sku": sku, "setup_time_hours": below(5) / 4.0, "min_production_qty": below(3) * 4.0,
+                "variable_manufacturing_cost": below(9)}));
+            if alternates {
+                eligible.push(json!({"location": "P", "sku": sku, "line_id": lines[1 - i % 2], "efficiency_rate": 0.8 + below(3) / 10.0}));
+            }
+        }
+        items.iter_mut().for_each(|i| i["min_production_qty"] = json!(i["min_production_qty"].as_f64().unwrap() as i64));
+        facts.extend(W.iter().map(|w| json!({"location": "P", "sku": "R", "week_start": w})));
+        items.push(json!({"location": "P", "sku": "R", "can_procure": true}));
+        // The same capacity in both units, as the alternate lines are planned in units.
+        let hours = 14.0 + below(8);
+        let line = |id: &str| json!({"location": "P", "line_id": id, "max_capacity": hours * rate, "available_hours_per_week": hours,
+            "overtime_cost": if overtime { json!(3.0) } else { json!(null) },
+            "max_overtime": if overtime { json!(if by_hours { 3.0 } else { 3.0 * rate }) } else { json!(null) }});
+        let v = json!({"config": {"solver": "milp", "milp_relative_gap": 0.01}, "facts": facts, "bom": bom, "item_locations": items,
+            "lines": [line("L"), line("M")], "line_eligibility": eligible});
+        let resp = run(&v);
+        for u in &resp.line_utilizations {
+            let beyond = |d: &&scm_lp_optimizer::schema::CapacityDeviationRow| {
+                d.line_id.as_ref() == Some(&u.line_id) && d.week_start == u.week_start
+            };
+            let extra: f64 = resp.capacity_deviations.iter().filter(beyond).map(|d| if by_hours { d.qty } else { d.qty / rate }).sum();
+            let mut used = 0.0;
+            for b in u.sku_breakdown.iter().filter(|b| b.used_hours > 0.0) {
+                let i: usize = b.sku[1..].parse().unwrap();
+                let eff = if b.alternate { v["line_eligibility"][i]["efficiency_rate"].as_f64().unwrap() } else { 1.0 };
+                let setup = v["item_locations"][i]["setup_time_hours"].as_f64().unwrap();
+                assert_eq!(b.setup_hours, setup, "{seed}: {b:?}");
+                used += b.used_hours;
+                assert!((b.used_hours - b.production_qty as f64 / rate / eff - setup).abs() < 0.5 / rate / eff + 0.01, "{seed}: {b:?}");
+                with_setups += (setup > 0.0) as usize;
+                with_alternate += b.alternate as usize;
+            }
+            assert!((u.used_hours - used).abs() < 0.03, "{seed}: {used} {u:?}");
+            assert!(u.used_hours <= hours + extra + 0.02, "{seed}: {} of {hours} + {extra}: {u:?}", u.used_hours);
+            assert!((u.utilization_pct - u.used_hours / hours * 100.0).abs() < 0.2, "{seed}: {u:?}");
+        }
+    }
+    assert!(with_setups > 100 && with_alternate > 20, "{with_setups} {with_alternate}");
+}

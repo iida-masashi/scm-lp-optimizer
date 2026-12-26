@@ -325,8 +325,8 @@ fn assemble_response(
     warnings.extend(report::persistence_warnings(model, &alt_line_usage, !recipe_production.is_empty()));
     warnings.extend(post.warnings.iter().cloned());
 
-    let alternate = analytics::alternate_production(model, lp, x, &post);
-    let line_utilizations = compute_line_utilizations(&post.prod_raw, &alternate, &post.runs, model, req, &solved.bottlenecks);
+    let line_use = analytics::line_use(model, lp, x, &post);
+    let line_utilizations = compute_line_utilizations(&post.prod_raw, &line_use, &post.runs, model, req, &solved.bottlenecks);
     let transport_flows = compute_transport_flows(&post.ship_out, &post.lanes, x, lp, model, req);
     let plan = analytics::PlanView::new(model, lp, x, &post);
     let (sku_psi_details, segments) = analytics::compute_psi_and_segments(&plan, req);

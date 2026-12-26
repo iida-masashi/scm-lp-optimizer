@@ -35,7 +35,7 @@ pub use cost::{
 pub use limits::Limits;
 pub use soft::SoftLimits;
 pub use formulator::{apply_relax_firm, formulate_lp};
-pub use lp::{CarryCols, FormulatedLp, LineSetup, SparseRow};
+pub use lp::{CarryCols, FormulatedLp, LineSetup, SetupTime, SparseRow};
 
 pub const V_SLOTS: usize = 6;
 pub const SLOT_P: usize = 0;
@@ -326,6 +326,25 @@ impl LpModel {
         let lots = self.lookups.procurement_lot_map.get(&self.key(p)).copied().unwrap_or((0, 1));
         let discrete = te < self.discrete.procurement;
         discrete::lots_at(lots, discrete, discrete)
+    }
+
+    /// The setups in `lp` that take time from a line. Those of firm production take none.
+    pub fn setup_times(&self, lp: &FormulatedLp) -> Vec<SetupTime> {
+        let per_line: HashSet<(usize, usize)> = lp.line_setups.iter().map(|s| (s.p, s.t)).collect();
+        let own = lp.setup_cols.iter().filter(|&&(m, t, _)| {
+            !per_line.contains(&(m, t)) && !self.production_is_firm(m, t) && self.maker_line(m).is_some()
+        });
+        let own = own.map(|&(maker, t, col)| SetupTime { maker, alternate: None, t, col, hours: self.setup_time(maker) });
+        let shared = lp.line_setups.iter();
+        let shared = shared.map(|s| SetupTime { maker: s.p, alternate: s.alternate, t: s.t, col: s.col, hours: self.setup_time(s.p) });
+        own.chain(shared).filter(|s| s.hours > 0.0).collect()
+    }
+
+    /// Units of a line's capacity that take `hours`.
+    pub fn setup_units(&self, loc: &str, line: &str, hours: f64) -> f64 {
+        let key = (loc.to_string(), line.to_string());
+        let of = |m: &HashMap<(String, String), f64>| m.get(&key).copied().unwrap_or(0.0);
+        crate::milp::setup_time_coeff(Some((false, of(&self.lookups.line_hours), of(&self.lookups.line_capacity))), hours)
     }
 
     /// Line quantity capacity in week `t`: weekly override, else the static line capacity, else 0.

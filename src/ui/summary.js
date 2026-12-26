@@ -231,7 +231,7 @@ function renderLineUtilizationSection() {
       ? '<span class="badge badge-red">ボトルネック上限</span>'
       : (r.utilization_pct >= 80 ? '<span class="badge badge-amber">高負荷</span>' : '<span class="badge badge-green">適正</span>');
     const breakdownStr = (r.sku_breakdown || [])
-      .map(b => `<span class="badge badge-blue" style="cursor:pointer; margin-right:4px;" onclick="jumpToSkuPsi('${r.location}','${b.sku}')">${b.sku}${b.recipe_id ? ` [製法 ${escapeHtml(b.recipe_id)}]` : ''}: ${b.production_qty}個 (${b.used_hours}h)${b.alternate ? ' 代替ライン' : ''}${b.setup_start ? ' 段取り開始' : ''}</span>`)
+      .map(b => `<span class="badge badge-blue" style="cursor:pointer; margin-right:4px;" onclick="jumpToSkuPsi('${r.location}','${b.sku}')">${b.sku}${b.recipe_id ? ` [製法 ${escapeHtml(b.recipe_id)}]` : ''}: ${b.production_qty}個 (${b.used_hours}h${b.setup_hours ? `、うち段取り ${b.setup_hours}h` : ''})${b.alternate ? ' 代替ライン' : ''}${b.setup_start ? ' 段取り開始' : ''}</span>`)
       .join('');
     tbl += `<tr class="${isCrit ? 'row-critical' : ''}">
       <td class="left"><b>${r.location}</b></td>
@@ -241,7 +241,7 @@ function renderLineUtilizationSection() {
         <div class="util-bar-bg"><div class="util-bar-fill" style="width:${Math.min(100, r.utilization_pct)}%; background:${barColor};"></div></div>
         <b style="color:${textColor};">${r.utilization_pct.toFixed(1)}%</b>
       </td>
-      <td>${r.used_hours.toFixed(1)} h / ${r.available_hours.toFixed(1)} h</td>
+      <td>${r.used_hours.toFixed(1)} h / ${r.available_hours.toFixed(1)} h${r.setup_hours ? `<br><small>うち段取り ${r.setup_hours.toFixed(1)} h</small>` : ''}</td>
       <td><b>${r.used_quantity.toLocaleString()}</b> / ${r.max_capacity_quantity.toLocaleString()}</td>
       <td class="left">${breakdownStr || '-'}</td>
       <td class="center">${badge}</td>

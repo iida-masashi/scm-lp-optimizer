@@ -84,7 +84,7 @@ pub fn compute_capacity_deviations(
 pub(super) struct PlanColumns {
     /// Production, and its split over alternate lines: the plan has none of its own, so the LP's is
     /// reduced with the final production. What rounding added stays on the primary line up to its
-    /// capacity, the rest goes to the alternate lines.
+    /// capacity, the rest goes to the alternate lines. With setups, the split is that of the capacity clip.
     pub production: Vec<f64>,
     /// The same with one setup per run (MILP).
     with_setups: Vec<f64>,
@@ -100,6 +100,13 @@ pub(super) fn plan_columns(model: &LpModel, lp: &FormulatedLp, x: &[f64], post: 
     if let Some(base) = lp.pa_base {
         for (e, edge) in model.alt_line_edges.iter().enumerate() {
             for t in 0..t_len {
+                if let Some(split) = &post.alternate {
+                    let (qty, made) = (split.qty.get(&(e, t)).copied().unwrap_or(0.0), split.made[&(edge.p, t)]);
+                    if made > 0 {
+                        production[base + e * t_len + t] = qty * (standard(model, &production, edge.p, t) / made as f64).min(1.0);
+                    }
+                    continue;
+                }
                 let solved = standard(model, x, edge.p, t);
                 if solved > model.zero_tol {
                     let col = base + e * t_len + t;
@@ -114,15 +121,29 @@ pub(super) fn plan_columns(model: &LpModel, lp: &FormulatedLp, x: &[f64], post: 
     plan
 }
 
-/// Final production on alternate lines: `(edge, week) -> qty`, without noise.
-pub fn alternate_production(model: &LpModel, lp: &FormulatedLp, x: &[f64], post: &PostprocessOutput) -> HashMap<(usize, usize), f64> {
-    let Some(base) = lp.pa_base else { return HashMap::new() };
+/// How the final plan uses the lines, besides the quantities per item.
+#[derive(Default)]
+pub struct LineUse {
+    /// Production on alternate lines: `(edge, week) -> qty`, without noise.
+    pub alternate: HashMap<(usize, usize), f64>,
+    /// Hours of the setup of a maker (`None`), or on the alternate line of an edge, per week.
+    pub setup_hours: HashMap<(usize, Option<usize>, usize), f64>,
+}
+
+pub fn line_use(model: &LpModel, lp: &FormulatedLp, x: &[f64], post: &PostprocessOutput) -> LineUse {
+    let setups = model.setup_times(lp);
+    if lp.pa_base.is_none() && setups.is_empty() {
+        return LineUse::default();
+    }
     let plan = plan_columns(model, lp, x, post);
-    (0..model.alt_line_edges.len())
-        .flat_map(|e| (0..model.t_len).map(move |t| (e, t)))
-        .map(|(e, t)| ((e, t), plan.production[base + e * model.t_len + t]))
-        .filter(|&(_, qty)| qty > 1e-4)
-        .collect()
+    let alternate = lp.pa_base.into_iter().flat_map(|base| {
+        let cells = (0..model.alt_line_edges.len()).flat_map(|e| (0..model.t_len).map(move |t| (e, t)));
+        cells.map(move |(e, t)| ((e, t), base + e * model.t_len + t))
+    });
+    LineUse {
+        alternate: alternate.map(|(cell, col)| (cell, plan.production[col])).filter(|&(_, qty)| qty > 1e-4).collect(),
+        setup_hours: setups.iter().filter(|s| plan.with_setups[s.col] > 0.5).map(|s| ((s.maker, s.alternate, s.t), s.hours)).collect(),
+    }
 }
 
 /// What the standard recipe of `p` makes, given the values of the columns.
@@ -155,6 +176,7 @@ fn with_setups(model: &LpModel, lp: &FormulatedLp, post: &PostprocessOutput, pro
 fn move_overload(model: &LpModel, lp: &FormulatedLp, x: &[f64], plan: &mut PlanColumns) {
     let Some(base) = lp.pa_base else { return };
     let t_len = model.t_len;
+    let setups: HashMap<(usize, usize), usize> = lp.line_setups.iter().filter_map(|s| Some(((s.alternate?, s.t), s.col))).collect();
     // Capacity left in a line row, with all the overtime the plan may use.
     let room = |plan: &PlanColumns, key: &LineWeek, row: usize| {
         let overtime = lp.soft.overtime.get(key).filter(|&&c| x[c] > model.zero_tol).map_or(0.0, |&c| lp.bounds[c].1);
@@ -172,10 +194,11 @@ fn move_overload(model: &LpModel, lp: &FormulatedLp, x: &[f64], plan: &mut PlanC
                 continue;
             };
             let col = base + e * t_len + t;
-            // Capacity one unit takes on the row, or frees on it.
-            let per_unit = |row: usize| {
+            // Capacity one unit of a column takes on the row, or frees on it.
+            let takes_of = |row: usize, col: usize| {
                 lp.ub_rows[row].terms.iter().filter(|&&(j, _)| j == col).map(|&(_, v)| v).sum::<f64>().abs()
             };
+            let per_unit = |row: usize| takes_of(row, col);
             let over = -room(plan, &from, from_row);
             let (frees, takes) = (per_unit(from_row), per_unit(to_row));
             if over <= model.zero_tol || frees <= 0.0 || takes <= 0.0 {
@@ -183,7 +206,13 @@ fn move_overload(model: &LpModel, lp: &FormulatedLp, x: &[f64], plan: &mut PlanC
             }
             let moved: f64 = siblings.iter().map(|&i| plan.production[base + i * t_len + t]).sum();
             let on_primary = standard(model, &plan.production, edge.p, t) - moved;
-            let qty = (over / frees).min(on_primary).min(room(plan, &to, to_row) / takes).max(0.0);
+            // The first units need a setup there.
+            let new_setup = setups.get(&(e, t)).copied().filter(|&s| plan.with_setups[s] < 0.5);
+            let left = room(plan, &to, to_row) - new_setup.map_or(0.0, |s| takes_of(to_row, s));
+            let qty = (over / frees).min(on_primary).min(left / takes).max(0.0);
+            if let Some(s) = new_setup.filter(|_| qty > model.zero_tol) {
+                plan.with_setups[s] = 1.0;
+            }
             plan.production[col] += qty;
             plan.with_setups[col] += qty;
         }
