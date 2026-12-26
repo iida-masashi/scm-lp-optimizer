@@ -1,6 +1,6 @@
 # 設計: 段取りグループの順序
 
-状態: 設計のみ（未実装）。対象は [#24](https://github.com/iida-masashi/scm-lp-optimizer/issues/24)。
+状態: 保留（設計のみ、未実装）。再開の条件は[7章](#7-着手の条件と順番)。対象は [#24](https://github.com/iida-masashi/scm-lp-optimizer/issues/24)。
 
 1つのラインで週に2回以上品目を切り替え、段取りの時間と費用が前後の組み合わせで変わる場合の設計です。週に1回までの切り替えは `lines.setup_carryover` で扱えますが、組み合わせによる違いは表せません。
 
