@@ -75,19 +75,22 @@ pub(in crate::lp_model) fn add_limits(model: &LpModel, cfg: &SolverConfig, lp: &
         return;
     }
     let penalty = objective_coeffs(model, cfg).ss_penalty;
-    for p in 0..model.n {
+    for (p, &penalty) in penalty.iter().enumerate() {
         for t in 0..t_len {
             let Some(min) = limits.receipt_min.get(&(p, t)) else { continue };
             let mut terms = receipts(p, t, -1.0);
-            terms.push((lp.add_col(f64::INFINITY, penalty[p]), -1.0));
+            terms.push((lp.add_col(f64::INFINITY, penalty), -1.0));
             lp.add_ub_row(terms, model.fixed_receipts(p, t) - min);
         }
     }
 }
 
+/// `((pair, week), column)`.
+type CellCol = ((usize, usize), usize);
+
 /// `lp` with every inventory limit made breakable at a cost of 1 per unit and no other cost: its
 /// solution shows which limits cannot be met. Returns the added `((pair, week), column)`.
-pub fn relax_inventory_limits(model: &LpModel, lp: &FormulatedLp) -> (FormulatedLp, Vec<((usize, usize), usize)>) {
+pub fn relax_inventory_limits(model: &LpModel, lp: &FormulatedLp) -> (FormulatedLp, Vec<CellCol>) {
     let mut lp = lp.clone();
     lp.c.iter_mut().for_each(|c| *c = 0.0);
     let mut cells: Vec<(usize, usize)> = model.limits.inventory.keys().copied().collect();

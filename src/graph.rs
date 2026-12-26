@@ -4,12 +4,15 @@ use std::collections::{HashMap, HashSet};
 
 pub const TERMINAL_DEMAND_LOOKBACK_WEEKS: usize = 4;
 
+/// `valid_from` / `valid_to` of one edge.
+pub type Validity = (Option<String>, Option<String>);
+
 /// Validity windows (`valid_from` / `valid_to`) of BOM edges, parallel to `bom_consumers[child]`.
 /// An edge applies to a parent completion in week `tp` when the parent's START week
 /// (`weeks[max(0, tp - prod_lt)]`) lies inside the window (openSCM `_bom_edge_active`).
 #[derive(Debug, Clone, Default)]
 pub struct BomWindows {
-    pub windows: HashMap<usize, Vec<(Option<String>, Option<String>)>>,
+    pub windows: HashMap<usize, Vec<Validity>>,
     pub weeks: Vec<String>,
 }
 
@@ -114,9 +117,9 @@ pub fn supplier_to_consumer_order(
     // Consumers not yet in the order per supplier, and the suppliers of each consumer in ascending order.
     let mut remaining = vec![0usize; n];
     let mut suppliers_of: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for p in 0..n {
+    for (p, open) in remaining.iter_mut().enumerate() {
         for &consumer in consumers_of.get(&p).into_iter().flatten() {
-            remaining[p] += 1;
+            *open += 1;
             suppliers_of[consumer].push(p);
         }
     }
@@ -134,16 +137,18 @@ pub fn supplier_to_consumer_order(
     order
 }
 
+/// Consumer, lead time, quantity per unit and, for a BOM edge, its supplier and position in `bom_consumers`.
+type OutEdge = (usize, i64, f64, Option<(usize, usize)>);
+
 /// Enrich `demand_for_target` (shape N×T) with downstream-node pull, shifted by LT (`solver_lp_model._propagate_downstream_demand`).
 pub fn propagate_downstream_demand(
     demand_for_target: &mut [Vec<f64>],
     bom_consumers: &HashMap<usize, Vec<(usize, f64, i64)>>,
     transport_consumers: &HashMap<usize, Vec<(usize, i64, f64)>>,
     n: usize,
-    t_len: usize,
     bom_windows: &BomWindows,
 ) {
-    let mut out_edges: HashMap<usize, Vec<(usize, i64, f64, Option<(usize, usize)>)>> = HashMap::new();
+    let mut out_edges: HashMap<usize, Vec<OutEdge>> = HashMap::new();
     for (&src_p, consumers) in transport_consumers {
         for &(dst_p, trans_lt, quota) in consumers {
             out_edges
@@ -177,14 +182,8 @@ pub fn propagate_downstream_demand(
                         }
                     }
                 }
-                if lt == 0 {
-                    for t in 0..t_len {
-                        demand_for_target[src_p][t] += mult * dst_row[t];
-                    }
-                } else if lt < t_len {
-                    for t in 0..(t_len - lt) {
-                        demand_for_target[src_p][t] += mult * dst_row[t + lt];
-                    }
+                for (own, pulled) in demand_for_target[src_p].iter_mut().zip(dst_row.iter().skip(lt)) {
+                    *own += mult * pulled;
                 }
             }
         }

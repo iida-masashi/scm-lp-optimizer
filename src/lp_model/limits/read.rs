@@ -340,7 +340,7 @@ impl LimitBuilder<'_> {
         let m = self.model;
         let mut skipped: BTreeSet<(usize, ChangeType)> = BTreeSet::new();
         for r in &req.plan_change_limits {
-            let is = |a: &Option<String>, b: &str| a.as_deref().map_or(true, |a| a.is_empty() || a == b);
+            let is = |a: &Option<String>, b: &str| a.as_deref().is_none_or(|a| a.is_empty() || a == b);
             for (p, pair) in m.all_pairs.iter().enumerate() {
                 let planned = match r.change_type {
                     ChangeType::Production => pair.can_produce,

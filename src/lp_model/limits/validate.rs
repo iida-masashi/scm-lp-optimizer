@@ -21,7 +21,7 @@ pub fn validate(req: &OptimizeRequestPayload) -> Result<(), OptimizerError> {
         return Err(OptimizerError::InvalidInput(format!("plan_change_limits: {problem}。")));
     }
     let err = |m: String| Err(OptimizerError::InvalidInput(m));
-    let ok = |v: Option<f64>| v.map_or(true, |v| v.is_finite() && v >= 0.0);
+    let ok = |v: Option<f64>| v.is_none_or(|v| v.is_finite() && v >= 0.0);
 
     let max_lots = req.item_locations.iter().any(|r| r.max_production_qty.is_some())
         || req.transport_routes.iter().any(|r| r.max_shipping_qty.is_some());

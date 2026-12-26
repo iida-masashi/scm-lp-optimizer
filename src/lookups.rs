@@ -1,6 +1,6 @@
 use crate::schema::{
-    BomRow, CapacityOverrideRow, ConstraintSwitches, InitInventoryRow, ItemLocationRow, LineEligibilityRow,
-    LocationRow, ProductionLineRow, TransportRouteRow, UomFactorRow,
+    BomRow, CapacityOverrideRow, ConstraintSwitches, ItemLocationRow, LineEligibilityRow,
+    LocationRow, OptimizeRequestPayload, ProductionLineRow, TransportRouteRow,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -90,6 +90,164 @@ impl MasterLookups {
         }
         out
     }
+
+    /// `lines`: capacity and hours, also added up per location.
+    fn add_lines(&mut self, lines: &[ProductionLineRow]) {
+        for row in lines {
+            let key = (row.location.clone(), row.line_id.clone());
+            let cap = row.max_capacity;
+            let hours = match row.available_hours_per_week {
+                Some(h) if h > 0.0 => h,
+                _ => 120.0,
+            };
+            self.line_capacity.insert(key.clone(), cap);
+            self.line_hours.insert(key, hours);
+            *self.location_capacity
+                .entry(row.location.clone())
+                .or_insert(0.0) += cap;
+        }
+    }
+
+    /// `bom`: structure, and line, rate and yield of the made items.
+    fn add_bom(&mut self, bom: &[BomRow]) {
+        for r in bom {
+            let rate_key = (r.target_location.clone(), r.parent_sku.clone());
+            self.bom_keys.insert(rate_key.clone());
+            if let Some(ref line_id) = r.line_id {
+                if !line_id.is_empty() {
+                    self.sku_to_line.insert(rate_key.clone(), line_id.clone());
+                }
+            }
+            self.yield_map
+                .entry(rate_key.clone())
+                .or_insert(normalize_yield_rate(r.yield_rate));
+            if let Some(rate_per_hour) = r.rate_per_hour.filter(|&rate| rate > 0.0) {
+                let rate = RateInfo { rate_per_hour, yield_rate: normalize_yield_rate(r.yield_rate) };
+                self.sku_production_rate.entry(rate_key).or_insert(rate);
+            }
+            self.bom_list.push(EnrichedBomRow {
+                source_location: resolve_bom_source_location(&r.target_location),
+                target_location: r.target_location.clone(),
+                parent_sku: r.parent_sku.clone(),
+                child_sku: r.child_sku.clone(),
+                quantity: r.quantity,
+                fixed_quantity: r.fixed_quantity.unwrap_or(0.0),
+                scrap_rate: normalize_scrap_rate(r.scrap_rate),
+                rate_per_hour: r.rate_per_hour.filter(|&v| v > 0.0),
+                yield_rate: r.yield_rate.filter(|&v| v > 0.0 && v <= 1.0),
+                line_id: r.line_id.clone(),
+                valid_from: r.valid_from.clone(),
+                valid_to: r.valid_to.clone(),
+            });
+        }
+    }
+
+    /// `transport_routes`, with the cheapest cost and the lots per destination.
+    fn add_transport_routes(&mut self, transport: &[TransportRouteRow]) {
+        for r in transport {
+            let key = (r.to_location.clone(), r.sku.clone());
+            self.transport_keys.insert(key.clone());
+            self.transport_list.push(r.clone());
+            let cost = r.transport_cost_per_unit.unwrap_or(0.0);
+            if cost > 0.0 {
+                let entry = self.transport_cost.entry(key.clone()).or_insert(cost);
+                if cost < *entry {
+                    *entry = cost;
+                }
+            }
+            let ship_min = r.min_shipping_qty.unwrap_or(0);
+            let ship_lot = r.shipping_lot_size.unwrap_or(1);
+            if ship_min > 0 || ship_lot > 1 {
+                self.shipping_lot_map.insert(key, (ship_min, ship_lot));
+            }
+        }
+    }
+
+    /// `item_locations`: planning parameters, costs and penalties per item and location.
+    fn add_item_locations(&mut self, item_locations: &[ItemLocationRow]) {
+        fn put<V>(map: &mut HashMap<LocSku, V>, key: &LocSku, value: Option<V>) {
+            if let Some(v) = value {
+                map.insert(key.clone(), v);
+            }
+        }
+        // Minimum and lot size, if one of them matters.
+        let lots = |min: Option<i64>, lot: Option<i64>| {
+            Some((min.unwrap_or(0), lot.unwrap_or(1))).filter(|&(min, lot)| min > 0 || lot > 1)
+        };
+        let positive = |v: Option<f64>| v.filter(|&v| v > 0.0);
+        for r in item_locations {
+            let key = &(r.location.clone(), r.sku.clone());
+            let production_lt = r.production_lt.filter(|&lt| lt != 0);
+            put(&mut self.can_procure_override_map, key, r.can_procure);
+            put(&mut self.prod_lt_map, key, production_lt);
+            put(&mut self.prod_block_lt_map, key, production_lt.map(|lt| (lt - r.safety_lt_weeks.unwrap_or(0)).max(0)));
+            put(&mut self.production_lot_map, key, lots(r.min_production_qty, r.production_lot_size));
+            put(&mut self.procurement_lot_map, key, lots(r.min_procurement_qty, r.purchase_lot_size));
+            put(&mut self.procurement_capacity_map, key, r.weekly_procurement_capacity);
+            put(&mut self.procurement_lt_map, key, r.procurement_lt_weeks.filter(|&lt| lt > 0));
+            put(&mut self.ss_weeks_map, key, r.safety_stock_weeks);
+            put(&mut self.buffer_ratio_map, key, r.excess_inventory_buffer_ratio);
+            put(&mut self.price_map, key, r.price);
+            put(&mut self.margin_map, key, r.price.map(|price| price - r.cost.unwrap_or(0.0)));
+            put(&mut self.cost_map, key, r.cost);
+            put(&mut self.setup_cost_map, key, positive(r.setup_cost));
+            put(&mut self.setup_time_map, key, positive(r.setup_time_hours));
+            put(&mut self.min_rem_shelf_map, key, r.min_remaining_shelf_life_weeks.filter(|&weeks| weeks > 0));
+            put(&mut self.var_mfg_cost_map, key, positive(r.variable_manufacturing_cost));
+            put(&mut self.selling_cost_map, key, r.variable_selling_cost);
+            put(&mut self.variable_cost_map, key, r.variable_cost);
+            put(&mut self.terminal_value_map, key, r.terminal_inventory_value);
+            put(&mut self.shortage_penalty_map, key, r.shortage_penalty);
+            put(&mut self.procurement_cost_map, key, r.procurement_unit_cost);
+        }
+    }
+
+    /// `locations`: holding cost, storage and allocation priority.
+    fn add_locations(&mut self, locations: &[LocationRow]) {
+        for row in locations {
+            if let Some(hc) = row.holding_cost {
+                self.location_holding_cost.insert(row.location.clone(), hc);
+            }
+            if let Some(hr) = row.holding_cost_rate {
+                self.location_holding_rate.insert(row.location.clone(), hr);
+            }
+            if let Some(u) = row.storage_capacity_uom.as_deref() {
+                let u = u.trim().to_uppercase();
+                if !u.is_empty() && u != "BASE" {
+                    self.storage_uom_map.insert(row.location.clone(), u);
+                }
+            }
+            if let Some(ap) = row.allocation_priority {
+                self.allocation_priority_map.insert(row.location.clone(), ap);
+            }
+            if let Some(sc) = row.max_storage_capacity {
+                self.storage_capacity_map.insert(row.location.clone(), sc);
+            }
+        }
+    }
+
+    /// `line_eligibility`: alternate lines, the most efficient first. Runs after `add_lines`.
+    fn add_line_eligibility(&mut self, line_eligibility: &[LineEligibilityRow]) {
+        for e in line_eligibility {
+            let eff = match e.efficiency_rate {
+                Some(x) if x != 0.0 => x,
+                _ => 1.0,
+            };
+            if eff > 0.0 && self.line_capacity.contains_key(&(e.location.clone(), e.line_id.clone())) {
+                self.line_eligibility_map
+                    .entry((e.location.clone(), e.sku.clone()))
+                    .or_default()
+                    .push((e.line_id.clone(), eff));
+            }
+        }
+        for v in self.line_eligibility_map.values_mut() {
+            v.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+        }
+    }
 }
 
 /// Parent process yield as a fraction in (0, 1]. None / <=0 / >1 read as 1.0.
@@ -142,229 +300,17 @@ pub fn resolve_bom_source_location(target_location: &str) -> String {
     target_location.to_string()
 }
 
-pub fn build_master_lookups(
-    lines: &[ProductionLineRow],
-    bom: &[BomRow],
-    transport: &[TransportRouteRow],
-    item_locations: &[ItemLocationRow],
-    init_inv: &[InitInventoryRow],
-    locations: &[LocationRow],
-    line_eligibility: &[LineEligibilityRow],
-    uom_factors: &[UomFactorRow],
-) -> MasterLookups {
+pub fn build_master_lookups(req: &OptimizeRequestPayload) -> MasterLookups {
     let mut lookups = MasterLookups::default();
-
-    for row in lines {
-        let key = (row.location.clone(), row.line_id.clone());
-        let cap = row.max_capacity;
-        let hours = match row.available_hours_per_week {
-            Some(h) if h > 0.0 => h,
-            _ => 120.0,
-        };
-        lookups.line_capacity.insert(key.clone(), cap);
-        lookups.line_hours.insert(key, hours);
-        *lookups
-            .location_capacity
-            .entry(row.location.clone())
-            .or_insert(0.0) += cap;
-    }
-
-    for r in bom {
-        let rate_key = (r.target_location.clone(), r.parent_sku.clone());
-        lookups.bom_keys.insert(rate_key.clone());
-        if let Some(ref line_id) = r.line_id {
-            if !line_id.is_empty() {
-                lookups.sku_to_line.insert(rate_key.clone(), line_id.clone());
-            }
-        }
-        lookups
-            .yield_map
-            .entry(rate_key.clone())
-            .or_insert(normalize_yield_rate(r.yield_rate));
-        if !lookups.sku_production_rate.contains_key(&rate_key) {
-            let rph = r.rate_per_hour.unwrap_or(0.0);
-            let yr = normalize_yield_rate(r.yield_rate);
-            if rph > 0.0 {
-                lookups.sku_production_rate.insert(
-                    rate_key,
-                    RateInfo {
-                        rate_per_hour: rph,
-                        yield_rate: yr,
-                    },
-                );
-            }
-        }
-        lookups.bom_list.push(EnrichedBomRow {
-            source_location: resolve_bom_source_location(&r.target_location),
-            target_location: r.target_location.clone(),
-            parent_sku: r.parent_sku.clone(),
-            child_sku: r.child_sku.clone(),
-            quantity: r.quantity,
-            fixed_quantity: r.fixed_quantity.unwrap_or(0.0),
-            scrap_rate: normalize_scrap_rate(r.scrap_rate),
-            rate_per_hour: r.rate_per_hour.filter(|&v| v > 0.0),
-            yield_rate: r.yield_rate.filter(|&v| v > 0.0 && v <= 1.0),
-            line_id: r.line_id.clone(),
-            valid_from: r.valid_from.clone(),
-            valid_to: r.valid_to.clone(),
-        });
-    }
-
-    for r in transport {
-        let key = (r.to_location.clone(), r.sku.clone());
-        lookups.transport_keys.insert(key.clone());
-        lookups.transport_list.push(r.clone());
-        let cost = r.transport_cost_per_unit.unwrap_or(0.0);
-        if cost > 0.0 {
-            let entry = lookups.transport_cost.entry(key.clone()).or_insert(cost);
-            if cost < *entry {
-                *entry = cost;
-            }
-        }
-        let ship_min = r.min_shipping_qty.unwrap_or(0);
-        let ship_lot = r.shipping_lot_size.unwrap_or(1);
-        if ship_min > 0 || ship_lot > 1 {
-            lookups.shipping_lot_map.insert(key, (ship_min, ship_lot));
-        }
-    }
-
-    for r in item_locations {
-        let key = (r.location.clone(), r.sku.clone());
-        if let Some(cp) = r.can_procure {
-            lookups.can_procure_override_map.insert(key.clone(), cp);
-        }
-        if let Some(plt) = r.production_lt {
-            if plt != 0 {
-                lookups.prod_lt_map.insert(key.clone(), plt);
-                let safety_lt = r.safety_lt_weeks.unwrap_or(0);
-                lookups
-                    .prod_block_lt_map
-                    .insert(key.clone(), (plt - safety_lt).max(0));
-            }
-        }
-        let p_min = r.min_production_qty.unwrap_or(0);
-        let p_lot = r.production_lot_size.unwrap_or(1);
-        if p_min > 0 || p_lot > 1 {
-            lookups.production_lot_map.insert(key.clone(), (p_min, p_lot));
-        }
-        let pr_min = r.min_procurement_qty.unwrap_or(0);
-        let pr_lot = r.purchase_lot_size.unwrap_or(1);
-        if pr_min > 0 || pr_lot > 1 {
-            lookups.procurement_lot_map.insert(key.clone(), (pr_min, pr_lot));
-        }
-        if let Some(pcap) = r.weekly_procurement_capacity {
-            lookups.procurement_capacity_map.insert(key.clone(), pcap);
-        }
-        if let Some(e_lt) = r.procurement_lt_weeks {
-            if e_lt > 0 {
-                lookups.procurement_lt_map.insert(key.clone(), e_lt);
-            }
-        }
-        if let Some(ss) = r.safety_stock_weeks {
-            lookups.ss_weeks_map.insert(key.clone(), ss);
-        }
-        if let Some(bratio) = r.excess_inventory_buffer_ratio {
-            lookups.buffer_ratio_map.insert(key.clone(), bratio);
-        }
-        if let Some(price) = r.price {
-            lookups.price_map.insert(key.clone(), price);
-            let cost = r.cost.unwrap_or(0.0);
-            lookups.margin_map.insert(key.clone(), price - cost);
-        }
-        if let Some(cost) = r.cost {
-            lookups.cost_map.insert(key.clone(), cost);
-        }
-        if let Some(sc) = r.setup_cost {
-            if sc > 0.0 {
-                lookups.setup_cost_map.insert(key.clone(), sc);
-            }
-        }
-        if let Some(st) = r.setup_time_hours {
-            if st > 0.0 {
-                lookups.setup_time_map.insert(key.clone(), st);
-            }
-        }
-        if let Some(mr) = r.min_remaining_shelf_life_weeks {
-            if mr > 0 {
-                lookups.min_rem_shelf_map.insert(key.clone(), mr);
-            }
-        }
-        if let Some(vmc) = r.variable_manufacturing_cost {
-            if vmc > 0.0 {
-                lookups.var_mfg_cost_map.insert(key.clone(), vmc);
-            }
-        }
-        if let Some(sc) = r.variable_selling_cost {
-            lookups.selling_cost_map.insert(key.clone(), sc);
-        }
-        if let Some(vc) = r.variable_cost {
-            lookups.variable_cost_map.insert(key.clone(), vc);
-        }
-        if let Some(tv) = r.terminal_inventory_value {
-            lookups.terminal_value_map.insert(key.clone(), tv);
-        }
-        if let Some(sp) = r.shortage_penalty {
-            lookups.shortage_penalty_map.insert(key.clone(), sp);
-        }
-        if let Some(proc_cost) = r.procurement_unit_cost {
-            lookups.procurement_cost_map.insert(key, proc_cost);
-        }
-    }
-
-    for row in init_inv {
-        lookups
-            .init_inv_map
-            .insert((row.location.clone(), row.sku.clone()), row.qty);
-    }
-
-    for row in locations {
-        if let Some(hc) = row.holding_cost {
-            lookups.location_holding_cost.insert(row.location.clone(), hc);
-        }
-        if let Some(hr) = row.holding_cost_rate {
-            lookups.location_holding_rate.insert(row.location.clone(), hr);
-        }
-        if let Some(u) = row.storage_capacity_uom.as_deref() {
-            let u = u.trim().to_uppercase();
-            if !u.is_empty() && u != "BASE" {
-                lookups.storage_uom_map.insert(row.location.clone(), u);
-            }
-        }
-        if let Some(ap) = row.allocation_priority {
-            lookups.allocation_priority_map.insert(row.location.clone(), ap);
-        }
-        if let Some(sc) = row.max_storage_capacity {
-            lookups.storage_capacity_map.insert(row.location.clone(), sc);
-        }
-    }
-
-    for u in uom_factors {
-        lookups
-            .uom_factors
-            .insert((u.sku.clone(), u.uom.trim().to_uppercase()), u.factor);
-    }
-
-    for e in line_eligibility {
-        let eff = match e.efficiency_rate {
-            Some(x) if x != 0.0 => x,
-            _ => 1.0,
-        };
-        if eff > 0.0 && lookups.line_capacity.contains_key(&(e.location.clone(), e.line_id.clone())) {
-            lookups
-                .line_eligibility_map
-                .entry((e.location.clone(), e.sku.clone()))
-                .or_default()
-                .push((e.line_id.clone(), eff));
-        }
-    }
-    for v in lookups.line_eligibility_map.values_mut() {
-        v.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.cmp(&b.0))
-        });
-    }
-
+    lookups.add_lines(&req.lines);
+    lookups.add_bom(&req.bom);
+    lookups.add_transport_routes(&req.transport_routes);
+    lookups.add_item_locations(&req.item_locations);
+    lookups.add_locations(&req.locations);
+    lookups.add_line_eligibility(&req.line_eligibility);
+    lookups.init_inv_map.extend(req.init_inventory.iter().map(|r| ((r.location.clone(), r.sku.clone()), r.qty)));
+    let factors = req.uom_factors.iter().map(|u| ((u.sku.clone(), u.uom.trim().to_uppercase()), u.factor));
+    lookups.uom_factors.extend(factors);
     lookups
 }
 

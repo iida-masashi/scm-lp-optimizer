@@ -218,10 +218,10 @@ pub(super) fn add_demand_columns(model: &LpModel, cfg: &SolverConfig, k: &Object
             };
             let extra = s.factor - 1.0;
             let mut previous: Option<usize> = None;
-            for t in 0..t_len {
+            for (t, open_at) in open_cols.iter_mut().enumerate() {
                 let ub = if backorder { dm.still_deliverable(p, s, t) } else { s.qty[t] };
                 let open = lp.add_col(ub, 0.0);
-                open_cols[t].push((open, 1.0));
+                open_at.push((open, 1.0));
                 if !backorder {
                     charge(SoftKind::ClassShortage, open, base(t) * extra, base(t) * s.factor, lp);
                     continue;

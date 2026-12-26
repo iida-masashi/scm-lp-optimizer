@@ -517,7 +517,7 @@ fn check_random_plan(seed: u64, solver: &str) -> bool {
     };
     let shipped = |from: &str, to: &str, sku: Option<&str>, w: &str| -> Vec<(&str, i64, bool)> {
         resp.transport_flows.iter()
-            .filter(|f| f.from_location == from && f.to_location == to && sku.map_or(true, |s| f.sku == s) && f.ship_week == w)
+            .filter(|f| f.from_location == from && f.to_location == to && sku.is_none_or(|s| f.sku == s) && f.ship_week == w)
             .map(|f| (f.sku.as_str(), f.qty, firm(to, &f.sku, &f.arrival_week)))
             .collect()
     };
@@ -550,7 +550,7 @@ fn check_random_plan(seed: u64, solver: &str) -> bool {
     }
     for f in resp.transport_flows.iter().filter(|f| f.qty > 0 && !firm(&f.to_location, &f.sku, &f.arrival_week)) {
         let route = routes.iter().find(|r| r["from_location"] == f.from_location.as_str() && r["to_location"] == f.to_location.as_str() && r["sku"] == f.sku.as_str()).unwrap();
-        assert!(route["max_shipping_qty"].as_i64().map_or(true, |m| f.qty <= m), "{ctx}: {f:?}");
+        assert!(route["max_shipping_qty"].as_i64().is_none_or(|m| f.qty <= m), "{ctx}: {f:?}");
         assert_eq!(f.qty % route["shipping_lot_size"].as_i64().unwrap(), 0, "{ctx}: {f:?}");
         for c in &closures {
             let closed = match c["type"].as_str().unwrap() {
@@ -563,7 +563,7 @@ fn check_random_plan(seed: u64, solver: &str) -> bool {
     }
     for row in &resp.sku_psi_details {
         let max = items.iter().find(|i| i["location"] == row.location.as_str() && i["sku"] == row.sku.as_str()).unwrap()["max_production_qty"].as_i64();
-        assert!(max.map_or(true, |m| row.production_qty <= m) || firm(&row.location, &row.sku, &row.week_start), "{ctx}: {row:?}");
+        assert!(max.is_none_or(|m| row.production_qty <= m) || firm(&row.location, &row.sku, &row.week_start), "{ctx}: {row:?}");
         let closed = closures.iter().any(|c| c["type"] == "receiving" && c["location"] == row.location.as_str() && c["week_start"] == row.week_start.as_str());
         assert!(!closed || row.procurement_in_qty == 0, "{ctx}: {row:?}");
     }

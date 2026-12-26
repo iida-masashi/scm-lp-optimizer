@@ -198,7 +198,7 @@ fn safety_stock_by_quantity_and_ratio() {
         let ratios = |v: &Value| {
             let r = run(v);
             ["A", "B"].map(|s| {
-                let d = r.sku_psi_details.iter().filter(|x| x.sku == s).last().unwrap();
+                let d = r.sku_psi_details.iter().rfind(|x| x.sku == s).unwrap();
                 d.safety_stock_deficit / d.safety_stock_target
             })
         };

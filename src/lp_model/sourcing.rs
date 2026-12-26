@@ -166,7 +166,7 @@ pub fn apply(model: &mut LpModel, req: &OptimizeRequestPayload) {
 
     let valid = |r: &SourcingQuotaRow, w: &str| {
         let open = |v: &Option<String>| v.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
-        open(&r.valid_from).map_or(true, |f| f.as_str() <= w) && open(&r.valid_to).map_or(true, |t| w <= t.as_str())
+        open(&r.valid_from).is_none_or(|f| f.as_str() <= w) && open(&r.valid_to).is_none_or(|t| w <= t.as_str())
     };
     let mut groups: Vec<QuotaGroup> = Vec::new();
     for (p, rows) in by_pair {

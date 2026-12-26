@@ -127,18 +127,20 @@ fn clean_uom(uom: &Option<String>) -> Option<String> {
     uom.as_deref().map(|u| u.trim().to_uppercase()).filter(|u| !u.is_empty() && u != "BASE")
 }
 
+fn warning(code: &str, location: &str, week: Option<&str>, message: String) -> ModelWarning {
+    let (location, week) = (Some(location.to_string()), week.map(str::to_string));
+    ModelWarning { code: code.to_string(), location, sku: None, week, message }
+}
+
 /// Resolve the request's rows to `model.handling` and `model.vehicles`.
 pub fn apply(model: &mut LpModel, req: &OptimizeRequestPayload) {
     let mut warnings = Vec::new();
-    let mut warn = |code: &str, location: &str, sku: Option<&str>, week: Option<&str>, message: String| {
-        warnings.push(ModelWarning {
-            code: code.to_string(),
-            location: Some(location.to_string()),
-            sku: sku.map(str::to_string),
-            week: week.map(str::to_string),
-            message,
-        });
-    };
+    model.handling = resolve_handling(model, req, &mut warnings);
+    model.vehicles = resolve_vehicles(model, req, &mut warnings);
+    model.warnings.extend(warnings);
+}
+
+fn resolve_handling(model: &LpModel, req: &OptimizeRequestPayload, warnings: &mut Vec<ModelWarning>) -> Vec<Handling> {
     // One entry per location and unit; the costs go with the first.
     let mut handling: BTreeMap<(String, Option<String>), Handling> = BTreeMap::new();
     let entry = |location: &str, uom: Option<String>| {
@@ -153,12 +155,12 @@ pub fn apply(model: &mut LpModel, req: &OptimizeRequestPayload) {
     };
     let capacity_on = req.config.constraints.handling_capacity;
     // Rows for every week first, so that a week's own row replaces them.
-    let every = |w: &Option<String>| w.as_deref().map_or(true, |w| w.trim().is_empty());
+    let every = |w: &Option<String>| w.as_deref().is_none_or(|w| w.trim().is_empty());
     let mut rows: Vec<_> = req.handling_capacities.iter().filter(|_| capacity_on).collect();
     rows.sort_by_key(|r| !every(&r.week_start));
     for r in rows {
         if !model.all_pairs.iter().any(|p| p.location == r.location) {
-            warn("limit_not_applied", &r.location, None, r.week_start.as_deref(), "計画に無い拠点のため、この荷役能力を無視しました。".into());
+            warnings.push(warning("limit_not_applied", &r.location, r.week_start.as_deref(), "計画に無い拠点のため、この荷役能力を無視しました。".into()));
             continue;
         }
         let uom = clean_uom(&r.uom);
@@ -183,17 +185,15 @@ pub fn apply(model: &mut LpModel, req: &OptimizeRequestPayload) {
             let fixed: f64 = h.pairs.iter().map(|&(p, u)| u * model.fixed_receipts(p, t)).sum();
             if fixed > cap {
                 h.cap[t] = Some(fixed);
-                warn(
-                    "firm_exceeds_limit",
-                    &h.location,
-                    None,
-                    Some(&model.weeks[t]),
-                    format!("確定済みの入荷 {fixed} が荷役能力 {cap} を超えています。確定数量を優先しました。"),
-                );
+                let message = format!("確定済みの入荷 {fixed} が荷役能力 {cap} を超えています。確定数量を優先しました。");
+                warnings.push(warning("firm_exceeds_limit", &h.location, Some(&model.weeks[t]), message));
             }
         }
     }
+    handling.into_values().collect()
+}
 
+fn resolve_vehicles(model: &LpModel, req: &OptimizeRequestPayload, warnings: &mut Vec<ModelWarning>) -> Vec<VehicleLane> {
     let mut lanes: BTreeMap<(String, String), VehicleLane> = BTreeMap::new();
     for r in &req.transport_vehicles {
         let uom = clean_uom(&r.uom);
@@ -203,7 +203,8 @@ pub fn apply(model: &mut LpModel, req: &OptimizeRequestPayload) {
         };
         let edges: Vec<usize> = (0..model.transport_edges.len()).filter(on_lane).collect();
         if edges.is_empty() {
-            warn("limit_not_applied", &r.to_location, None, None, format!("{} からの輸送ルートが無いため、輸送手段を無視しました。", r.from_location));
+            let message = format!("{} からの輸送ルートが無いため、輸送手段を無視しました。", r.from_location);
+            warnings.push(warning("limit_not_applied", &r.to_location, None, message));
             continue;
         }
         let key = (r.from_location.clone(), r.to_location.clone());
@@ -227,9 +228,7 @@ pub fn apply(model: &mut LpModel, req: &OptimizeRequestPayload) {
             max: r.max_vehicles.map(|m| m as f64),
         });
     }
-    model.handling = handling.into_values().collect();
-    model.vehicles = lanes.into_values().collect();
-    model.warnings.extend(warnings);
+    lanes.into_values().collect()
 }
 
 /// Cheapest number of each vehicle that carries `load`, within the maximums if possible.
@@ -246,7 +245,7 @@ pub fn vehicles_for(load: f64, vehicles: &[Vehicle]) -> Vec<f64> {
             let tail = if left <= 1e-6 * v.capacity { Some((0.0, vec![0.0; rest.len()])) } else { best(left, rest) };
             if let Some((cost, mut counts)) = tail {
                 let cost = cost + n * v.fixed_cost;
-                if found.as_ref().map_or(true, |f| cost < f.0 - 1e-9) {
+                if found.as_ref().is_none_or(|f| cost < f.0 - 1e-9) {
                     counts.insert(0, n);
                     found = Some((cost, counts));
                 }

@@ -58,22 +58,28 @@ impl CostBreakdown {
     }
 }
 
+/// The integer plan as reported.
+pub struct ReportedPlan<'a> {
+    pub post: &'a PostprocessOutput,
+    /// Pair by pair, week by week.
+    pub psi: &'a [SkuPsiDetailRow],
+    pub segments: &'a [SegmentWeek],
+    pub deviations: &'a [CapacityDeviationRow],
+}
+
 /// Cost of the solver's solution and of the final integer plan.
 pub fn compute_cost_summary(
     model: &LpModel,
     cfg: &SolverConfig,
     lp: &FormulatedLp,
     x: &[f64],
-    post: &PostprocessOutput,
-    psi: &[SkuPsiDetailRow],
-    segments: &[SegmentWeek],
-    deviations: &[CapacityDeviationRow],
+    plan: &ReportedPlan<'_>,
 ) -> CostSummary {
     let k = unit_costs(model, cfg);
     CostSummary {
         objective: if cfg.profit_maximization { "profit" } else { "cost" }.to_string(),
         solver_solution: solution_costs(model, cfg, &k, lp, x).finish(),
-        final_plan: plan_costs(model, cfg, &k, lp, x, post, psi, segments, deviations).finish(),
+        final_plan: PlanCosts { model, cfg, k: &k, lp, x, plan }.total().finish(),
     }
 }
 
@@ -135,141 +141,179 @@ fn solution_costs(model: &LpModel, cfg: &SolverConfig, k: &ObjectiveCoeffs, lp: 
     b
 }
 
-/// The integer plan as reported in `sku_psi_details` and `transport_flows`. Every production run
-/// (week with production, or a run over several weeks on a line that keeps its setup) pays its setup cost,
-/// also when the solver (LP) ignored setups.
-fn plan_costs(
-    model: &LpModel,
-    cfg: &SolverConfig,
-    k: &ObjectiveCoeffs,
-    lp: &FormulatedLp,
-    x: &[f64],
-    post: &PostprocessOutput,
-    psi: &[SkuPsiDetailRow],
-    segments: &[SegmentWeek],
-    deviations: &[CapacityDeviationRow],
-) -> CostBreakdown {
-    let t_len = model.t_len;
-    let qty = |m: &HashMap<(usize, usize), i64>, p, t| *m.get(&(p, t)).unwrap_or(&0) as f64;
-    let mut b = CostBreakdown::default();
-    // Rows come pair by pair, week by week.
-    for (i, row) in psi.iter().enumerate() {
-        let (p, t) = (i / t_len, i % t_len);
+/// Prices the integer plan as reported in `sku_psi_details` and `transport_flows`.
+struct PlanCosts<'a> {
+    model: &'a LpModel,
+    cfg: &'a SolverConfig,
+    k: &'a ObjectiveCoeffs,
+    lp: &'a FormulatedLp,
+    x: &'a [f64],
+    plan: &'a ReportedPlan<'a>,
+}
+
+fn qty(plan: &HashMap<(usize, usize), i64>, p: usize, t: usize) -> f64 {
+    *plan.get(&(p, t)).unwrap_or(&0) as f64
+}
+
+impl PlanCosts<'_> {
+    fn total(&self) -> CostBreakdown {
+        let mut b = CostBreakdown::default();
+        for (i, row) in self.plan.psi.iter().enumerate() {
+            self.add_row(&mut b, i / self.model.t_len, i % self.model.t_len, row);
+        }
+        for (&(e, _), &q) in &self.plan.post.lanes.ship {
+            b.transport += self.model.transport_edges[e].3 * q as f64;
+        }
+        self.add_segments(&mut b);
+        self.add_sources(&mut b);
+        b.transport_fixed = vehicle_usage(self.model, self.plan.post).iter().map(|v| v.fixed_cost).sum();
+        self.add_handling(&mut b);
+        self.add_plan_changes(&mut b);
+        self.add_deviations(&mut b);
+        self.add_alternate_lines(&mut b);
+        b
+    }
+
+    /// One pair in one week. Every production run (week with production, or a run over several weeks on a line
+    /// that keeps its setup) pays its setup cost, also when the solver (LP) ignored setups.
+    fn add_row(&self, b: &mut CostBreakdown, p: usize, t: usize, row: &SkuPsiDetailRow) {
         let made = row.production_qty as f64;
+        let ordered = qty(&self.plan.post.release_out, p, t);
         let cell = Cell {
             production: made,
-            order: qty(&post.release_out, p, t),
-            held: held(cfg, row.opening_inv, row.ending_inv),
+            order: ordered,
+            held: held(self.cfg, row.opening_inv, row.ending_inv),
             shortage: row.shortage_qty,
             ss_deficit: row.safety_stock_deficit,
         };
-        b.add_cell(model, cfg, k, p, t, &cell);
-        if let Some(m) = model.soft.max_inventory.get(&p) {
-            b.excess_inventory_penalty += excess_inventory_penalty(cfg, k, p, m) * row.excess_inventory_qty;
+        b.add_cell(self.model, self.cfg, self.k, p, t, &cell);
+        if let Some(m) = self.model.soft.max_inventory.get(&p) {
+            b.excess_inventory_penalty += excess_inventory_penalty(self.cfg, self.k, p, m) * row.excess_inventory_qty;
         }
-        if cfg.safety_stock_basis == SafetyStockBasis::Ratio {
+        if self.cfg.safety_stock_basis == SafetyStockBasis::Ratio {
             b.safety_stock_penalty +=
-                k.ss_penalty[p] * ratio_surcharge(row.safety_stock_deficit, row.safety_stock_target);
+                self.k.ss_penalty[p] * ratio_surcharge(row.safety_stock_deficit, row.safety_stock_target);
         }
-        if let Some(s) = model.shelf_life.get(&p) {
+        if let Some(s) = self.model.shelf_life.get(&p) {
             // Losses of the opening lots are not a decision.
-            let lots = model.projected_expiries.as_ref().map_or(0.0, |e| e[p][t]);
-            b.shelf_life_penalty += shelf_life::penalty(k, p, s) * ((row.expired_qty - lots).max(0.0) + row.over_age_qty);
+            let lots = self.model.projected_expiries.as_ref().map_or(0.0, |e| e[p][t]);
+            b.shelf_life_penalty += shelf_life::penalty(self.k, p, s) * ((row.expired_qty - lots).max(0.0) + row.over_age_qty);
         }
-        b.fixed_demand_penalty += freeze::uncovered_cost(model, k, p, row.uncovered_fixed_qty);
-        if post.runs.starts(&post.prod_raw, p, t) {
-            b.setup += k.setup[p];
-        }
-
-        if qty(&post.release_out, p, t) > 0.0 {
-            b.procurement_fixed += model.fixed_order_cost.get(&p).copied().unwrap_or(0.0);
+        b.fixed_demand_penalty += freeze::uncovered_cost(self.model, self.k, p, row.uncovered_fixed_qty);
+        if self.plan.post.runs.starts(&self.plan.post.prod_raw, p, t) {
+            b.setup += self.k.setup[p];
         }
 
-        let shipped = qty(&post.ship_out, p, t);
-        if !post.lanes.lane_dsts.contains(&p) {
-            b.transport += k.pairs[p].replen * shipped;
+        if ordered > 0.0 {
+            b.procurement_fixed += self.model.fixed_order_cost.get(&p).copied().unwrap_or(0.0);
         }
-        if lp.stability_base.is_some() {
-            let prev = |f: fn(&crate::schema::FactRow) -> i64| model.fact(p, t).map_or(0.0, |r| f(r) as f64);
-            let pair = &model.all_pairs[p];
-            let mut moved = 0.0;
-            if pair.can_produce {
-                moved += (made - prev(|r| r.production_qty)).abs();
+
+        let shipped = qty(&self.plan.post.ship_out, p, t);
+        if !self.plan.post.lanes.lane_dsts.contains(&p) {
+            b.transport += self.k.pairs[p].replen * shipped;
+        }
+        if self.lp.stability_base.is_some() {
+            b.plan_stability_penalty += self.cfg.plan_stability_lambda * self.moved(p, t, made, shipped);
+        }
+        if t + 1 == self.model.t_len {
+            let valued = if self.model.legacy { row.ending_inv } else { row.ending_inv.min(self.model.target_inv[p][t]) };
+            b.terminal_inventory_credit -= self.k.terminal_credit[p] * valued;
+        }
+    }
+
+    /// Production and replenishment that differ from the plan before.
+    fn moved(&self, p: usize, t: usize, made: f64, shipped: f64) -> f64 {
+        let prev = |f: fn(&crate::schema::FactRow) -> i64| self.model.fact(p, t).map_or(0.0, |r| f(r) as f64);
+        let pair = &self.model.all_pairs[p];
+        let mut moved = 0.0;
+        if pair.can_produce {
+            moved += (made - prev(|r| r.production_qty)).abs();
+        }
+        if pair.can_replenish {
+            moved += (shipped - prev(|r| r.replenishment_qty)).abs();
+        }
+        moved
+    }
+
+    /// Demand segments with their own factor: the rows carry every shortage at the item's own cost.
+    fn add_segments(&self, b: &mut CostBreakdown) {
+        for s in self.plan.segments {
+            let factor = self.model.demand_model.segments[&s.p][s.segment].factor;
+            let backorder = self.model.backorder_pairs.contains(&s.p);
+            if backorder {
+                b.backlog_penalty += self.k.backlog[s.p] * (factor - 1.0) * s.open;
             }
-            if pair.can_replenish {
-                moved += (shipped - prev(|r| r.replenishment_qty)).abs();
+            if !backorder || s.t + 1 == self.model.t_len {
+                b.shortage_penalty += self.k.shortage(self.model, self.cfg, s.p, s.t) * (factor - 1.0) * s.open;
             }
-            b.plan_stability_penalty += cfg.plan_stability_lambda * moved;
-        }
-        if t + 1 == t_len {
-            let valued = if model.legacy { row.ending_inv } else { row.ending_inv.min(model.target_inv[p][t]) };
-            b.terminal_inventory_credit -= k.terminal_credit[p] * valued;
-        }
-    }
-    for (&(e, _), &q) in &post.lanes.ship {
-        b.transport += model.transport_edges[e].3 * q as f64;
-    }
-    // The rows above carry every shortage at the item's own cost.
-    for s in segments {
-        let factor = model.demand_model.segments[&s.p][s.segment].factor;
-        let backorder = model.backorder_pairs.contains(&s.p);
-        if backorder {
-            b.backlog_penalty += k.backlog[s.p] * (factor - 1.0) * s.open;
-        }
-        if !backorder || s.t + 1 == t_len {
-            b.shortage_penalty += k.shortage(model, cfg, s.p, s.t) * (factor - 1.0) * s.open;
-        }
-        if s.lost > 0.0 {
-            let week = s.t - model.demand_model.max_delay[&s.p];
-            b.shortage_penalty += k.shortage(model, cfg, s.p, week) * factor * s.lost;
+            if s.lost > 0.0 {
+                let week = s.t - self.model.demand_model.max_delay[&s.p];
+                b.shortage_penalty += self.k.shortage(self.model, self.cfg, s.p, week) * factor * s.lost;
+            }
         }
     }
-    for g in &model.quotas {
-        b.quota_penalty += group_penalty(cfg, k, g, |s, t| source_qty(model, post, g.p, s, t));
+
+    /// Sourcing quotas and cost tiers.
+    fn add_sources(&self, b: &mut CostBreakdown) {
+        for g in &self.model.quotas {
+            b.quota_penalty += group_penalty(self.cfg, self.k, g, |s, t| source_qty(self.model, self.plan.post, g.p, s, t));
+        }
+        for tiers in &self.model.cost_tiers {
+            for t in 0..self.model.t_len {
+                let amount = match tiers.source {
+                    Source::Purchase => qty(&self.plan.post.release_out, tiers.p, t),
+                    other => source_qty(self.model, self.plan.post, tiers.p, other, t),
+                };
+                *b.soft_item(tiers.kind()) += tiers.surcharge(self.model, self.k, amount);
+            }
+        }
     }
-    for tiers in &model.cost_tiers {
-        for t in 0..t_len {
-            let amount = match tiers.source {
-                Source::Purchase => qty(&post.release_out, tiers.p, t),
-                other => source_qty(model, post, tiers.p, other, t),
+
+    fn add_handling(&self, b: &mut CostBreakdown) {
+        for h in self.model.handling.iter().filter(|h| h.in_cost > 0.0 || h.out_cost > 0.0) {
+            for &(p, _) in &h.pairs {
+                for t in 0..self.model.t_len {
+                    let i = p * self.model.t_len + t;
+                    let (inbound, outbound) = handled(&self.plan.psi[i], (t > 0).then(|| &self.plan.psi[i - 1]));
+                    b.handling += h.in_cost * inbound + h.out_cost * outbound;
+                }
+            }
+        }
+    }
+
+    /// Quantities below the minimums of `plan_change_limits`.
+    fn add_plan_changes(&self, b: &mut CostBreakdown) {
+        let (l, post) = (&self.model.limits, self.plan.post);
+        for (cells, plan) in
+            [(&l.production_min, &post.prod_raw), (&l.order_min, &post.release_out), (&l.replenishment_min, &post.replen_out)]
+        {
+            for (&(p, t), min) in cells {
+                b.plan_stability_penalty += plan_change_penalty(self.k) * (min - qty(plan, p, t)).max(0.0);
+            }
+        }
+    }
+
+    /// Overtime, storage overflow and usage below the minimum.
+    fn add_deviations(&self, b: &mut CostBreakdown) {
+        for d in self.plan.deviations {
+            let kind = match d.deviation_type {
+                DeviationType::Overtime => SoftKind::Overtime,
+                DeviationType::StorageOverflow => SoftKind::StorageOverflow,
+                DeviationType::MinUsageShortfall => SoftKind::MinUsage,
             };
-            *b.soft_item(tiers.kind()) += tiers.surcharge(model, k, amount);
+            *b.soft_item(kind) += d.cost;
         }
     }
-    b.transport_fixed = vehicle_usage(model, post).iter().map(|v| v.fixed_cost).sum();
-    for h in model.handling.iter().filter(|h| h.in_cost > 0.0 || h.out_cost > 0.0) {
-        for &(p, _) in &h.pairs {
-            for t in 0..t_len {
-                let i = p * t_len + t;
-                let (inbound, outbound) = handled(&psi[i], (t > 0).then(|| &psi[i - 1]));
-                b.handling += h.in_cost * inbound + h.out_cost * outbound;
+
+    fn add_alternate_lines(&self, b: &mut CostBreakdown) {
+        if let Some(base) = self.lp.pa_base {
+            let plan = plan_columns(self.model, self.lp, self.x, self.plan.post);
+            for (e, edge) in self.model.alt_line_edges.iter().enumerate() {
+                let used: f64 = plan.production[base + e * self.model.t_len..base + (e + 1) * self.model.t_len].iter().sum();
+                b.alternate_line += alt_line_extra_cost(self.model, self.cfg, edge) * used;
             }
         }
     }
-    let l = &model.limits;
-    for (cells, plan) in
-        [(&l.production_min, &post.prod_raw), (&l.order_min, &post.release_out), (&l.replenishment_min, &post.replen_out)]
-    {
-        for (&(p, t), min) in cells {
-            b.plan_stability_penalty += plan_change_penalty(k) * (min - qty(plan, p, t)).max(0.0);
-        }
-    }
-    for d in deviations {
-        let kind = match d.deviation_type {
-            DeviationType::Overtime => SoftKind::Overtime,
-            DeviationType::StorageOverflow => SoftKind::StorageOverflow,
-            DeviationType::MinUsageShortfall => SoftKind::MinUsage,
-        };
-        *b.soft_item(kind) += d.cost;
-    }
-    if let Some(base) = lp.pa_base {
-        let plan = plan_columns(model, lp, x, post);
-        for (e, edge) in model.alt_line_edges.iter().enumerate() {
-            let used: f64 = plan.production[base + e * t_len..base + (e + 1) * t_len].iter().sum();
-            b.alternate_line += alt_line_extra_cost(model, cfg, edge) * used;
-        }
-    }
-    b
 }
 
 #[cfg(test)]

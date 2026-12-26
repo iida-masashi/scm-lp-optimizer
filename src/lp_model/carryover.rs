@@ -192,9 +192,9 @@ fn add_run(model: &LpModel, lp: &mut FormulatedLp, cols: &CarryCols, cells: &[Ce
     let weeks = cells.len();
     let made = |t: usize| var_idx(p, t, SLOT_P, model.t_len);
     let mut most = Vec::with_capacity(weeks);
-    for t in 0..weeks {
+    for (t, &cell) in cells.iter().enumerate() {
         let hi = lp.bounds[made(t)].1;
-        let week = match cells[t] {
+        let week = match cell {
             Cell::Closed => 0.0,
             Cell::Firm => hi,
             Cell::Free => {
@@ -202,10 +202,10 @@ fn add_run(model: &LpModel, lp: &mut FormulatedLp, cols: &CarryCols, cells: &[Ce
                 hi.min(horizon_ub).min(cap.unwrap_or(f64::INFINITY))
             }
         };
-        if cells[t] != Cell::Closed {
+        if cell != Cell::Closed {
             lp.add_ub_row(vec![(made(t), 1.0), (cols.carried[t], -week), (cols.start[t], -week)], 0.0);
         }
-        most.push(if cells[t] == Cell::Free { week } else { 0.0 });
+        most.push(if cell == Cell::Free { week } else { 0.0 });
     }
 
     let material = model.bom_fixed.iter().any(|(c, f)| f.iter().zip(&model.bom_consumers[c]).any(|(&q, e)| q > 0.0 && e.0 == p));

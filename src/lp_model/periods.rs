@@ -115,8 +115,8 @@ pub fn apply(model: &mut LpModel, req: &OptimizeRequestPayload) {
         let lead_time = |s: i64| {
             let day = first.map(|f| f + Duration::weeks(s));
             let covers = |r: &&&LeadTimePeriodRow| {
-                date(&r.valid_from).map_or(true, |f| day.is_some_and(|d| f <= d))
-                    && date(&r.valid_to).map_or(true, |t| day.is_some_and(|d| d <= t))
+                date(&r.valid_from).is_none_or(|f| day.is_some_and(|d| f <= d))
+                    && date(&r.valid_to).is_none_or(|t| day.is_some_and(|d| d <= t))
             };
             // The last matching row wins.
             rows.iter().rev().find(covers).map_or(base, |r| r.lead_time_weeks)
@@ -149,8 +149,8 @@ fn apply_rates(model: &mut LpModel) {
                 let day = model.weeks[start].as_str();
                 let valid = |r: &&&crate::lookups::EnrichedBomRow| {
                     let cut = |d: &str| d[..10.min(d.len())].to_string();
-                    r.valid_from.as_ref().map_or(true, |f| cut(f).as_str() <= day)
-                        && r.valid_to.as_ref().map_or(true, |t| cut(t).as_str() >= day)
+                    r.valid_from.as_ref().is_none_or(|f| cut(f).as_str() <= day)
+                        && r.valid_to.as_ref().is_none_or(|t| cut(t).as_str() >= day)
                 };
                 let find = |f: fn(&crate::lookups::EnrichedBomRow) -> Option<f64>| rows.iter().filter(valid).find_map(|r| f(r));
                 let yield_rate = find(|r| r.yield_rate);

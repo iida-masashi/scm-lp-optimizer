@@ -4,14 +4,14 @@ use chrono::NaiveDate;
 
 use crate::graph::{
     assert_uniform_weekly_axis, bucket_receipts_by_week, compute_safety_stock_target,
-    propagate_downstream_demand, BomWindows,
+    propagate_downstream_demand, BomWindows, Validity,
 };
 use crate::lookups::{
     apply_profit_masters, apply_shortage_penalties, build_capacity_calendar, build_master_lookups,
     drop_disabled_constraints, MasterLookups,
 };
 use crate::schema::{
-    FactRow, ModelWarning, OptimizeRequestPayload, OptimizerError, SolverConfig,
+    FactRow, ModelWarning, OptimizeRequestPayload, OptimizerError, SolverConfig, TransportRouteRow,
 };
 
 use super::cost::{bom_factor, compute_value_added_costs};
@@ -56,48 +56,19 @@ struct FirmAndProtected {
 /// Build the backend-agnostic LP model (`solver_lp_model._build_lp_model`).
 /// Returns `Ok(None)` when `facts` is empty or has no pairs.
 pub fn build_lp_model(req: &OptimizeRequestPayload) -> Result<Option<LpModel>, OptimizerError> {
-    validate_costs(req)?;
-    limits::validate(req)?;
-    soft::validate(req)?;
-    discrete::validate(req)?;
-    demand::validate(req)?;
-    logistics::validate(req)?;
-    sourcing::validate(req)?;
-    periods::validate(req)?;
-    tiers::validate(req)?;
-    shelf_life::validate(req)?;
-    substitution::validate(req)?;
-    freeze::validate(req)?;
+    validate(req)?;
     if req.facts.is_empty() {
         return Ok(None);
     }
 
-    let mut lookups = build_master_lookups(
-        &req.lines,
-        &req.bom,
-        &req.transport_routes,
-        &req.item_locations,
-        &req.init_inventory,
-        &req.locations,
-        &req.line_eligibility,
-        &req.uom_factors,
-    );
-    if req.config.profit_maximization {
-        // A penalty is not money, so it would distort the profit objective.
-        lookups.shortage_penalty_map.clear();
-        apply_profit_masters(&mut lookups);
-    } else {
-        apply_shortage_penalties(&mut lookups);
-    }
+    let mut lookups = read_masters(req);
     let on = req.config.constraints;
-    drop_disabled_constraints(&mut lookups, &on);
-    apply_init_lot_fallback(&mut lookups, &req.init_lots);
 
     let (facts_pairs, weeks) = collect_pairs_and_weeks(&req.facts);
     let t_len = weeks.len();
     assert_uniform_weekly_axis(&weeks)?;
 
-    let (all_pairs, pair_idx_map, ghost_pairs, warnings) =
+    let Pairs { all: all_pairs, index: pair_idx_map, ghosts: ghost_pairs, warnings } =
         build_pairs_and_ghosts(&lookups, &facts_pairs);
 
     let n = all_pairs.len();
@@ -105,7 +76,7 @@ pub fn build_lp_model(req: &OptimizeRequestPayload) -> Result<Option<LpModel>, O
         return Ok(None);
     }
 
-    let (bom_consumers, bom_win_map, mut bom_fixed) = build_bom_adjacency(&lookups, &pair_idx_map);
+    let BomAdjacency { consumers: bom_consumers, windows: bom_win_map, fixed: mut bom_fixed } = build_bom_adjacency(&lookups, &pair_idx_map);
     if !discrete::is_milp(req) {
         bom_fixed.clear();
     }
@@ -119,37 +90,19 @@ pub fn build_lp_model(req: &OptimizeRequestPayload) -> Result<Option<LpModel>, O
     let facts = facts_by_cell(&req.facts, &pair_idx_map, n, &weeks);
     let demand: Vec<Vec<f64>> =
         facts.chunks(t_len).map(|row| row.iter().map(|f| f.as_ref().map_or(0.0, |f| f.sales_qty)).collect()).collect();
-    let mut demand_for_target = demand.clone();
     let substitution = substitution::resolve(req, &weeks, &pair_idx_map)?;
-    // What the opening lots serve: an old item keeps its demand while it is used up.
-    let mut demand_for_lots = demand_for_target.clone();
-    substitution.move_demand(&mut demand_for_lots, true);
-    substitution.move_demand(&mut demand_for_target, false);
-
     let bom_windows = BomWindows {
         windows: bom_win_map,
         weeks: weeks.clone(),
     };
-    propagate_downstream_demand(
-        &mut demand_for_target,
-        &bom_consumers,
-        &tr.consumers,
-        n,
-        t_len,
-        &bom_windows,
-    );
-    if substitution.edges.is_empty() {
-        demand_for_lots.clone_from(&demand_for_target);
-    } else {
-        propagate_downstream_demand(&mut demand_for_lots, &bom_consumers, &tr.consumers, n, t_len, &bom_windows);
-    }
+    let served = served_demand(&demand, &substitution, &bom_consumers, &tr.consumers, &bom_windows);
 
     let target_inv = build_target_inventory(
         &all_pairs,
         t_len,
         &lookups,
         &facts,
-        &demand_for_target,
+        &served.by_target,
         req.config.terminal_lookback_weeks,
     );
     let receipts_opt = build_scheduled_receipts(&req.scheduled_receipts, &weeks, &pair_idx_map, n);
@@ -166,28 +119,13 @@ pub fn build_lp_model(req: &OptimizeRequestPayload) -> Result<Option<LpModel>, O
         &weeks,
         &pair_idx_map,
         &lookups,
-        &demand_for_lots,
+        &served.by_lots,
         n,
     );
     let alt_line_edges = build_alt_line_edges(&all_pairs, &lookups, &req.config);
 
-    let backorder_sku_set: HashSet<&str> =
-        req.backorder_skus.iter().map(|s| s.as_str()).collect();
-    let backorder_pairs: HashSet<usize> = all_pairs
-        .iter()
-        .enumerate()
-        .filter(|(_, pair)| backorder_sku_set.contains(pair.sku.as_str()))
-        .map(|(p, _)| p)
-        .collect();
-
-    let fixed_order_cost = req
-        .item_locations
-        .iter()
-        .filter_map(|r| {
-            let p = pair_idx_map.get(&(r.location.clone(), r.sku.clone()))?;
-            r.fixed_procurement_cost.filter(|&c| c > 0.0).map(|c| (*p, c))
-        })
-        .collect();
+    let backorder_pairs = (0..n).filter(|&p| req.backorder_skus.contains(&all_pairs[p].sku)).collect();
+    let fixed_order_cost = fixed_order_costs(req, &pair_idx_map);
 
     let mut model = LpModel {
         lookups,
@@ -246,27 +184,98 @@ pub fn build_lp_model(req: &OptimizeRequestPayload) -> Result<Option<LpModel>, O
         legacy: req.config.legacy_openscm_parity,
         warnings,
     };
-    carryover::apply(&mut model, req)?;
-    periods::apply(&mut model, req);
-    freeze::apply(&mut model, req);
-    let firm = build_firm_and_protected(&model);
+    apply_settings(&mut model, req)?;
+    Ok(Some(model))
+}
+
+fn validate(req: &OptimizeRequestPayload) -> Result<(), OptimizerError> {
+    validate_costs(req)?;
+    limits::validate(req)?;
+    soft::validate(req)?;
+    discrete::validate(req)?;
+    demand::validate(req)?;
+    logistics::validate(req)?;
+    sourcing::validate(req)?;
+    periods::validate(req)?;
+    tiers::validate(req)?;
+    shelf_life::validate(req)?;
+    substitution::validate(req)?;
+    freeze::validate(req)
+}
+
+/// The masters as the plan uses them: with the costs of the objective and without disabled constraints.
+fn read_masters(req: &OptimizeRequestPayload) -> MasterLookups {
+    let mut lookups = build_master_lookups(req);
+    if req.config.profit_maximization {
+        // A penalty is not money, so it would distort the profit objective.
+        lookups.shortage_penalty_map.clear();
+        apply_profit_masters(&mut lookups);
+    } else {
+        apply_shortage_penalties(&mut lookups);
+    }
+    drop_disabled_constraints(&mut lookups, &req.config.constraints);
+    apply_init_lot_fallback(&mut lookups, &req.init_lots);
+    lookups
+}
+
+/// Demand per pair and week, with what the pairs further down need.
+struct ServedDemand {
+    /// For the safety stock targets.
+    by_target: Vec<Vec<f64>>,
+    /// For the opening lots: an old item keeps its demand while it is used up.
+    by_lots: Vec<Vec<f64>>,
+}
+
+fn served_demand(
+    demand: &[Vec<f64>],
+    substitution: &substitution::Substitution,
+    bom_consumers: &HashMap<usize, Vec<(usize, f64, i64)>>,
+    transport_consumers: &HashMap<usize, Vec<(usize, i64, f64)>>,
+    bom_windows: &BomWindows,
+) -> ServedDemand {
+    let served = |old_items_keep_theirs: bool| {
+        let mut out = demand.to_vec();
+        substitution.move_demand(&mut out, old_items_keep_theirs);
+        propagate_downstream_demand(&mut out, bom_consumers, transport_consumers, demand.len(), bom_windows);
+        out
+    };
+    let by_target = served(false);
+    let by_lots = if substitution.edges.is_empty() { by_target.clone() } else { served(true) };
+    ServedDemand { by_target, by_lots }
+}
+
+/// `item_locations.fixed_procurement_cost` per pair.
+fn fixed_order_costs(req: &OptimizeRequestPayload, pair_idx_map: &HashMap<(String, String), usize>) -> HashMap<usize, f64> {
+    let rows = req.item_locations.iter().filter_map(|r| {
+        let p = pair_idx_map.get(&(r.location.clone(), r.sku.clone()))?;
+        r.fixed_procurement_cost.filter(|&c| c > 0.0).map(|c| (*p, c))
+    });
+    rows.collect()
+}
+
+/// Resolve the settings that need the assembled model. Later ones build on earlier ones.
+fn apply_settings(model: &mut LpModel, req: &OptimizeRequestPayload) -> Result<(), OptimizerError> {
+    carryover::apply(model, req)?;
+    periods::apply(model, req);
+    freeze::apply(model, req);
+    let firm = build_firm_and_protected(model);
     model.firm_purchase = firm.firm_purchase;
     model.firm_purchase_rhs = firm.firm_purchase_rhs;
     model.protected_p = firm.protected_p;
     model.protected_r = firm.protected_r;
     model.protected_e = firm.protected_e;
     model.has_firm_cells = firm.has_firm_cells;
-    freeze::set_need(&mut model);
-    logistics::apply(&mut model, req);
-    limits::apply(&mut model, req)?;
-    soft::apply(&mut model, req);
-    demand::apply(&mut model, req);
-    sourcing::apply(&mut model, req);
-    tiers::apply(&mut model, req);
-    shelf_life::apply(&mut model, req);
-    substitution::apply(&mut model);
+    freeze::set_need(model);
+    logistics::apply(model, req);
+    limits::apply(model, req)?;
+    soft::apply(model, req);
+    demand::apply(model, req);
+    sourcing::apply(model, req);
+    tiers::apply(model, req);
+    shelf_life::apply(model, req);
+    substitution::apply(model);
     model.warnings.extend(discrete::warnings(req));
-    Ok(Some(model))
+    Ok(())
 }
 
 /// Negative weights or penalties would reward what they are meant to discourage.
@@ -275,7 +284,7 @@ fn validate_costs(req: &OptimizeRequestPayload) -> Result<(), OptimizerError> {
     if !req.config.cost_weights.values().into_iter().all(ok) {
         return Err(OptimizerError::InvalidInput("config.cost_weights には 0 以上の値を指定してください。".to_string()));
     }
-    match req.item_locations.iter().find(|r| !r.shortage_penalty.map_or(true, ok)) {
+    match req.item_locations.iter().find(|r| !r.shortage_penalty.is_none_or(ok)) {
         Some(r) => Err(OptimizerError::InvalidInput(format!(
             "item_locations.shortage_penalty には 0 以上の値を指定してください（{}/{}）。",
             r.location, r.sku
@@ -312,15 +321,18 @@ fn collect_pairs_and_weeks(facts: &[FactRow]) -> (BTreeSet<(String, String)>, Ve
     (ls_pairs_set, weeks_set.into_iter().collect())
 }
 
+struct Pairs {
+    all: Vec<PairNode>,
+    index: HashMap<(String, String), usize>,
+    /// Suppliers that have no rows in `facts`.
+    ghosts: HashSet<usize>,
+    warnings: Vec<ModelWarning>,
+}
+
 fn build_pairs_and_ghosts(
     lookups: &MasterLookups,
     facts_pairs: &BTreeSet<(String, String)>,
-) -> (
-    Vec<PairNode>,
-    HashMap<(String, String), usize>,
-    HashSet<usize>,
-    Vec<ModelWarning>,
-) {
+) -> Pairs {
     let manufactured_skus: HashSet<String> = lookups
         .bom_list
         .iter()
@@ -384,20 +396,25 @@ fn build_pairs_and_ghosts(
         });
     }
 
-    (all_pairs, pair_idx_map, ghost_pairs, warnings)
+    Pairs { all: all_pairs, index: pair_idx_map, ghosts: ghost_pairs, warnings }
+}
+
+/// The parents per component; the lists of a component are parallel.
+struct BomAdjacency {
+    /// `(parent, quantity per unit, production lead time)`.
+    consumers: HashMap<usize, Vec<(usize, f64, i64)>>,
+    windows: HashMap<usize, Vec<Validity>>,
+    /// Quantity per production run, for components that have one.
+    fixed: HashMap<usize, Vec<f64>>,
 }
 
 fn build_bom_adjacency(
     lookups: &MasterLookups,
     pair_idx_map: &HashMap<(String, String), usize>,
-) -> (
-    HashMap<usize, Vec<(usize, f64, i64)>>,
-    HashMap<usize, Vec<(Option<String>, Option<String>)>>,
-    HashMap<usize, Vec<f64>>,
-) {
-    let mut bom_consumers: HashMap<usize, Vec<(usize, f64, i64)>> = HashMap::new();
-    let mut bom_win_map: HashMap<usize, Vec<(Option<String>, Option<String>)>> = HashMap::new();
-    let mut bom_fixed: HashMap<usize, Vec<f64>> = HashMap::new();
+) -> BomAdjacency {
+    let mut consumers: HashMap<usize, Vec<(usize, f64, i64)>> = HashMap::new();
+    let mut windows: HashMap<usize, Vec<Validity>> = HashMap::new();
+    let mut fixed: HashMap<usize, Vec<f64>> = HashMap::new();
     for r in &lookups.bom_list {
         let src = (r.source_location.clone(), r.child_sku.clone());
         let parent = (r.target_location.clone(), r.parent_sku.clone());
@@ -406,28 +423,70 @@ fn build_bom_adjacency(
             let prod_lt = *lookups.prod_lt_map.get(&parent).unwrap_or(&0);
             let yr = *lookups.yield_map.get(&parent).unwrap_or(&1.0);
             let effective_qty = bom_factor(r.quantity, r.scrap_rate, yr);
-            bom_consumers
+            consumers
                 .entry(src_p)
                 .or_default()
                 .push((parent_p, effective_qty, prod_lt));
-            bom_win_map
+            windows
                 .entry(src_p)
                 .or_default()
                 .push((r.valid_from.clone(), r.valid_to.clone()));
-            bom_fixed.entry(src_p).or_default().push(r.fixed_quantity);
+            fixed.entry(src_p).or_default().push(r.fixed_quantity);
         }
     }
-    bom_fixed.retain(|_, v| v.iter().any(|&q| q > 0.0));
-    (bom_consumers, bom_win_map, bom_fixed)
+    fixed.retain(|_, v| v.iter().any(|&q| q > 0.0));
+    BomAdjacency { consumers, windows, fixed }
 }
 
-fn build_transport_graph(
+/// `(index in transport_list, quota_pct)` of a route.
+type QuotaEntry = (usize, Option<f64>);
+
+/// How the routes to each destination share its arrivals.
+struct RouteShares {
+    /// Per route: its fixed share; 0 for a route that only the solver can choose, or that is not used.
+    multiplier: Vec<f64>,
+    has_quota_split: bool,
+    /// Destinations whose routes the solver chooses from.
+    dynamic_dsts: HashSet<(String, String)>,
+    quota_dsts: HashSet<usize>,
+    /// Lots of the chosen route per single-source destination.
+    chosen_lots: HashMap<(String, String), (i64, i64)>,
+}
+
+fn route_lots(r: &TransportRouteRow) -> (i64, i64) {
+    (r.min_shipping_qty.unwrap_or(0).max(0), r.shipping_lot_size.unwrap_or(1).max(1))
+}
+
+/// The route used without quotas: by (transport_lt, transport_cost_per_unit) ascending; tie-broken by first index.
+fn first_choice(lookups: &MasterLookups, entries: &[QuotaEntry]) -> usize {
+    entries
+        .iter()
+        .min_by(|&&(idx_a, _), &&(idx_b, _)| {
+            let ra = &lookups.transport_list[idx_a];
+            let rb = &lookups.transport_list[idx_b];
+            let lt_a = ra.transport_lt.unwrap_or(0);
+            let lt_b = rb.transport_lt.unwrap_or(0);
+            let cost_a = ra.transport_cost_per_unit.unwrap_or(0.0);
+            let cost_b = rb.transport_cost_per_unit.unwrap_or(0.0);
+            lt_a.cmp(&lt_b)
+                .then_with(|| {
+                    cost_a
+                        .partial_cmp(&cost_b)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| idx_a.cmp(&idx_b))
+        })
+        .map(|&(idx, _)| idx)
+        .unwrap()
+}
+
+fn share_routes(
     lookups: &MasterLookups,
     pair_idx_map: &HashMap<(String, String), usize>,
     cfg: &SolverConfig,
     soft_quota: &HashSet<(String, String)>,
-) -> TransportGraph {
-    let mut quota_groups: HashMap<(String, String), Vec<(usize, Option<f64>)>> = HashMap::new();
+) -> RouteShares {
+    let mut quota_groups: HashMap<(String, String), Vec<QuotaEntry>> = HashMap::new();
     for (r_idx, r) in lookups.transport_list.iter().enumerate() {
         let dst_key = (r.to_location.clone(), r.sku.clone());
         quota_groups
@@ -441,10 +500,6 @@ fn build_transport_graph(
     let mut dynamic_dsts: HashSet<(String, String)> = HashSet::new();
     let mut quota_dsts: HashSet<usize> = HashSet::new();
     let mut chosen_lots: HashMap<(String, String), (i64, i64)> = HashMap::new();
-    let route_lots = |r_idx: usize| {
-        let r = &lookups.transport_list[r_idx];
-        (r.min_shipping_qty.unwrap_or(0).max(0), r.shipping_lot_size.unwrap_or(1).max(1))
-    };
     for (dst_key, entries) in &quota_groups {
         let soft = soft_quota.contains(dst_key);
         if !soft && entries.len() >= 2 && entries.iter().all(|(_, p)| p.is_some()) {
@@ -459,33 +514,23 @@ fn build_transport_graph(
             if (cfg.dynamic_sourcing || soft) && entries.len() >= 2 {
                 dynamic_dsts.insert(dst_key.clone());
             }
-            // Winner by (transport_lt, transport_cost_per_unit) ascending; tie-broken by first index
-            let winner_idx = entries
-                .iter()
-                .min_by(|&&(idx_a, _), &&(idx_b, _)| {
-                    let ra = &lookups.transport_list[idx_a];
-                    let rb = &lookups.transport_list[idx_b];
-                    let lt_a = ra.transport_lt.unwrap_or(0);
-                    let lt_b = rb.transport_lt.unwrap_or(0);
-                    let cost_a = ra.transport_cost_per_unit.unwrap_or(0.0);
-                    let cost_b = rb.transport_cost_per_unit.unwrap_or(0.0);
-                    lt_a.cmp(&lt_b)
-                        .then_with(|| {
-                            cost_a
-                                .partial_cmp(&cost_b)
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                        })
-                        .then_with(|| idx_a.cmp(&idx_b))
-                })
-                .map(|&(idx, _)| idx)
-                .unwrap();
-            chosen_lots.insert(dst_key.clone(), route_lots(winner_idx));
+            let winner_idx = first_choice(lookups, entries);
+            chosen_lots.insert(dst_key.clone(), route_lots(&lookups.transport_list[winner_idx]));
             for &(r_idx, _) in entries {
                 route_multiplier[r_idx] = if r_idx == winner_idx { 1.0 } else { 0.0 };
             }
         }
     }
+    RouteShares { multiplier: route_multiplier, has_quota_split, dynamic_dsts, quota_dsts, chosen_lots }
+}
 
+fn build_transport_graph(
+    lookups: &MasterLookups,
+    pair_idx_map: &HashMap<(String, String), usize>,
+    cfg: &SolverConfig,
+    soft_quota: &HashSet<(String, String)>,
+) -> TransportGraph {
+    let shares = share_routes(lookups, pair_idx_map, cfg, soft_quota);
     let mut consumers: HashMap<usize, Vec<(usize, i64, f64)>> = HashMap::new();
     let mut edges: Vec<(usize, usize, i64, f64)> = Vec::new();
     let mut edge_routes: Vec<EdgeRoute> = Vec::new();
@@ -497,14 +542,14 @@ fn build_transport_graph(
         if let (Some(&src_p), Some(&dst_p)) = (pair_idx_map.get(&src), pair_idx_map.get(&dst)) {
             let trans_lt = r.transport_lt.unwrap_or(0);
             let cost = route_unit_cost(r.transport_cost_per_unit, cfg);
-            let mult = route_multiplier[r_idx];
+            let mult = shares.multiplier[r_idx];
             if mult > 0.0 {
                 *replen_cost_by_dst.entry(dst_p).or_insert(0.0) += mult * cost;
             }
-            let is_dynamic = dynamic_dsts.contains(&dst);
+            let is_dynamic = shares.dynamic_dsts.contains(&dst);
             if is_dynamic || mult > 0.0 {
                 edges.push((src_p, dst_p, trans_lt, cost));
-                edge_routes.push(EdgeRoute { route: r_idx, mult, lots: route_lots(r_idx) });
+                edge_routes.push(EdgeRoute { route: r_idx, mult, lots: route_lots(r) });
             }
             if is_dynamic {
                 dynamic_edges.push((src_p, dst_p, trans_lt, cost));
@@ -524,10 +569,10 @@ fn build_transport_graph(
         edges,
         dynamic_edges,
         replen_cost_by_dst,
-        has_quota_split,
+        has_quota_split: shares.has_quota_split,
         edge_routes,
-        quota_dsts,
-        chosen_lots,
+        quota_dsts: shares.quota_dsts,
+        chosen_lots: shares.chosen_lots,
     }
 }
 

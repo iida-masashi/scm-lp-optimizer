@@ -36,7 +36,7 @@ fn coefficients(v: Value) -> Vec<f64> {
 fn shortages(resp: &OptimizeResponsePayload) -> Vec<f64> {
     let mut rows: Vec<_> = resp.sku_psi_details.iter().collect();
     rows.sort_by(|a, b| a.week_start.cmp(&b.week_start));
-    rows.iter().map(|r| r.shortage_qty as f64).collect()
+    rows.iter().map(|r| r.shortage_qty).collect()
 }
 
 fn has_warning(resp: &OptimizeResponsePayload, code: &str) -> bool {

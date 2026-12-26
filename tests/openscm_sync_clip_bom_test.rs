@@ -85,7 +85,7 @@ fn item(loc: &str, sku: &str) -> ItemLocationRow {
 fn qty(resp: &scm_lp_optimizer::schema::OptimizeResponsePayload, loc: &str, sku: &str, week: Option<&str>) -> i64 {
     resp.facts
         .iter()
-        .filter(|f| f.location == loc && f.sku == sku && week.map_or(true, |w| f.week_start == w))
+        .filter(|f| f.location == loc && f.sku == sku && week.is_none_or(|w| f.week_start == w))
         .map(|f| f.replenishment_qty)
         .sum()
 }
