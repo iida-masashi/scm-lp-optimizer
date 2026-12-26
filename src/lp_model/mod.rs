@@ -1,6 +1,7 @@
 pub mod balance;
 pub mod builder;
 pub mod capacity;
+pub mod carryover;
 pub mod cost;
 pub mod demand;
 pub mod formulator;
@@ -32,7 +33,7 @@ pub use cost::{
 pub use limits::Limits;
 pub use soft::SoftLimits;
 pub use formulator::{apply_relax_firm, formulate_lp};
-pub use lp::{FormulatedLp, LineSetup, SparseRow};
+pub use lp::{CarryCols, FormulatedLp, LineSetup, SparseRow};
 
 pub const V_SLOTS: usize = 6;
 pub const SLOT_P: usize = 0;
@@ -145,6 +146,8 @@ pub struct LpModel {
     /// Cost per purchase order.
     pub fixed_order_cost: HashMap<usize, f64>,
     pub discrete: discrete::DiscreteWeeks,
+    /// Lines that keep their setup from week to week (MILP).
+    pub carryover: carryover::Carryover,
     /// Validity windows parallel to `bom_consumers`.
     pub bom_windows: BomWindows,
     /// `supplier_p -> Vec<(dst_p, trans_lt, mult)>`
@@ -279,8 +282,17 @@ impl LpModel {
         self.receipts.as_ref().map_or(0.0, |r| r[p][t]) + self.firm_purchase_rhs.get(&(p, t)).copied().unwrap_or(0.0)
     }
 
-    /// `(moq, lot_size)` for production of pair `p` in week `t` (default `(0, 1)`).
+    /// `(moq, lot_size)` for production of pair `p` in week `t` (default `(0, 1)`). Where runs go on
+    /// over several weeks, a single week has none, see [`LpModel::run_lots`].
     pub fn production_lots(&self, p: usize, t: usize) -> (i64, i64) {
+        if self.carries_setup(p, t) {
+            return (0, 1);
+        }
+        self.run_lots(p, t)
+    }
+
+    /// `(moq, lot_size)` for a whole production run of pair `p` that ends in week `t`.
+    pub fn run_lots(&self, p: usize, t: usize) -> (i64, i64) {
         let lots = self.lookups.production_lot_map.get(&self.key(p)).copied().unwrap_or((0, 1));
         discrete::lots_at(lots, t < self.discrete.setups, t < self.discrete.production_lots)
     }

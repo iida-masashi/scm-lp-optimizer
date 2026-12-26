@@ -8,7 +8,7 @@ use crate::lp_model::{var_idx, LpModel, SLOT_E, SLOT_I, SLOT_P, SLOT_R, ZERO_TOL
 use crate::schema::ModelWarning;
 
 use super::lanes::{Leg, LegKind, Lanes};
-use super::PairWeekKey;
+use super::{PairWeekKey, Runs};
 
 /// Integer plan quantities being clipped, plus the LP solution they were rounded from.
 struct ClipState<'a> {
@@ -18,6 +18,7 @@ struct ClipState<'a> {
     replen_out: &'a mut HashMap<PairWeekKey, i64>,
     ship_out: &'a mut HashMap<PairWeekKey, i64>,
     lanes: &'a mut Lanes,
+    runs: &'a Runs,
     /// `config.deployment_rule` shares out what is scarce.
     fair: bool,
 }
@@ -79,8 +80,9 @@ impl ClipState<'_> {
             d_bom += bom_qty * (self.prod(parent_p, tp) as f64 - self.lp(parent_p, tp, SLOT_P));
         }
         for (parent_p, tp, qty) in self.model.bom_fixed_draws(p, t) {
-            let runs = |q: f64| if q > 0.0 { qty } else { 0.0 };
-            d_bom += runs(self.prod(parent_p, tp) as f64) - runs(self.lp(parent_p, tp, SLOT_P));
+            let used = |runs: bool| if runs { qty } else { 0.0 };
+            let planned = self.runs.planned_start(parent_p, tp).unwrap_or_else(|| self.lp(parent_p, tp, SLOT_P) > 0.0);
+            d_bom += used(self.runs.starts(self.prod_raw, parent_p, tp)) - used(planned);
         }
 
         let d_out: f64 = legs.iter().map(|leg| self.lanes.delta(leg, self.ship_out, self.x, self.model)).sum();
@@ -167,11 +169,13 @@ impl ClipState<'_> {
             let (moq, lot) = self.model.production_lots(parent_p, tp);
             let keep = round_down_to_lot(made as f64 - deficit / qty, moq, lot, self.floor_slack());
             let cut = made - keep;
+            let mut fixed = self.model.bom_fixed_draws(p, t);
+            fixed.retain(|f| f.0 == parent_p && self.runs.starts(self.prod_raw, f.0, f.1));
             self.prod_raw.insert((parent_p, tp), keep);
+            fixed.retain(|f| !self.runs.starts(self.prod_raw, f.0, f.1));
             let mut freed = (cut as f64) * qty;
             if keep == 0 {
-                let fixed = self.model.bom_fixed_draws(p, t);
-                freed += fixed.iter().filter(|f| (f.0, f.1) == (parent_p, tp)).map(|f| f.2).sum::<f64>();
+                freed += fixed.iter().map(|f| f.2).sum::<f64>();
             }
             deficit -= freed;
             *cum += freed;
@@ -183,11 +187,13 @@ impl ClipState<'_> {
 /// Walk suppliers before consumers and, wherever rounding made a source's projected inventory
 /// negative, cut what it ships (then the BOM parents it feeds) until the balance is non-negative.
 /// A deficit that only firmed draws cause is reported as `firm_draw_exceeds_supply`.
+#[allow(clippy::too_many_arguments)]
 pub fn clip_transport_to_supply(
     prod_raw: &mut HashMap<PairWeekKey, i64>,
     replen_out: &mut HashMap<PairWeekKey, i64>,
     ship_out: &mut HashMap<PairWeekKey, i64>,
     lanes: &mut Lanes,
+    runs: &Runs,
     x: &[f64],
     model: &LpModel,
     warnings: &mut Vec<ModelWarning>,
@@ -195,7 +201,7 @@ pub fn clip_transport_to_supply(
     let mut order = lanes.consumer_first_order(model);
     order.reverse();
     let fair = model.freeze.fair;
-    let mut st = ClipState { model, x, prod_raw, replen_out, ship_out, lanes, fair };
+    let mut st = ClipState { model, x, prod_raw, replen_out, ship_out, lanes, runs, fair };
 
     for p in order {
         let has_drains = st.lanes.supplies(model, p);

@@ -70,7 +70,7 @@
 * **3つのソルバーバックエンド（`config.solver`）**:
   * `"lp"`（既定）: Pure Rust の主双対内点法 [`clarabel`](https://crates.io/crates/clarabel)。C/C++ 依存なし・高速・双対値（Shadow Price）あり。解は内点のため小数を含み、ロット丸めで openSCM と数ユニットずれることがあります。
   * `"highs"`: HiGHS 単体法による LP。**openSCM と同じソルバー**で頂点解が得られ、`tests/parity/` の7シナリオで openSCM の計画と全セル一致します。双対値あり。`milp_time_limit_secs` は `highs` にも効きます。
-  * `"milp"`: HiGHS による MILP。ロット整数 `Z`・最小バッチ/セットアップ binary `Y`（`setup_cost` / `setup_time_hours`、固定の材料消費 `fixed_quantity`、発注の固定費 `fixed_procurement_cost`）、輸送手段の台数、数量割引を厳密に扱います。整数で解く週は `discrete_weeks` で項目別に限定できます。`milp_time_limit_secs`（既定 60）で打ち切り、その時点の最良解を返します（応答の `status` は `"optimal"` のままで、打ち切りは `run_stats.time_limit_reached` で分かります）。実行可能解が1つも見つかっていなければエラーになります（`highs` も同じ）。双対値は無く、`bottlenecks` は満杯の行を限界値 1.0 で返します。
+  * `"milp"`: HiGHS による MILP。ロット整数 `Z`・最小バッチ/セットアップ binary `Y`（`setup_cost` / `setup_time_hours`、固定の材料消費 `fixed_quantity`、発注の固定費 `fixed_procurement_cost`）、週をまたぐ段取りの引き継ぎ（`lines.setup_carryover`）、輸送手段の台数、数量割引を厳密に扱います。整数で解く週は `discrete_weeks` で項目別に限定できます。`milp_time_limit_secs`（既定 60）で打ち切り、その時点の最良解を返します（応答の `status` は `"optimal"` のままで、打ち切りは `run_stats.time_limit_reached` で分かります）。実行可能解が1つも見つかっていなければエラーになります（`highs` も同じ）。双対値は無く、`bottlenecks` は満杯の行を限界値 1.0 で返します。
   * `highs` / `milp` には CMake・C++ コンパイラ・libclang が必要です（`highs` feature、既定で有効）。不要な環境では `cargo build --release --no-default-features` で Clarabel のみのビルドにできます。
 * **計算速度**:
   * 疎行列（CSC: Compressed Sparse Column）を Rust のメモリ上で直接構築し、プロセス起動や Python オブジェクト生成のオーバーヘッドなしに求解します。ノートPCでの求解時間は、70品目拠点×13週で約30ミリ秒、675品目拠点×26週で約3秒、2,700品目拠点×26週で約21秒です（`lp`。[計測結果](docs/performance.md)）。
@@ -589,6 +589,7 @@ scm-lp-optimizer/
 │   │   ├── cost.rs                    # 付加価値コスト・ペアコスト・利益警告・供給単位コスト計算
 │   │   ├── builder.rs                 # バックエンド非依存 LP モデル構築 (build_lp_model)
 │   │   ├── discrete.rs                # MILP の固定量・固定費と、整数で解く週の設定
+│   │   ├── carryover.rs               # 週をまたぐ段取りの引き継ぎ（MILP）
 │   │   ├── soft.rs                    # 費用を払って超えられる制約（能力拡張・最低稼働・最大在庫・安全在庫の設定）
 │   │   ├── limits/                    # 週別の上限・輸送能力・休業週・変動幅（検査・読み取り・確定数量との調整・制約行）
 │   │   ├── demand.rs                  # 需要区分・優先順位・最大遅延
@@ -614,6 +615,7 @@ scm-lp-optimizer/
 │   │   ├── mod.rs                     # パイプライン (extract_postprocess_output)・facts への書き戻し
 │   │   ├── rounding.rs                # ロット丸め・確定セル復元・輸送量の初期化
 │   │   ├── lanes.rs                   # 調達元ごとの引当（動的調達は経路別の出荷表）
+│   │   ├── runs.rs                    # 週をまたぐ段取りの範囲と、ロットへの切り下げ
 │   │   ├── capacity_clip.rs           # ライン/拠点能力クリップ（数量・時間モード共通、代替ライン溢れ）
 │   │   ├── transport_clip.rs          # 上流供給連動クリップ (PMU-9b)
 │   │   ├── excess_clip.rs             # 過剰在庫クリップ (L-10)
@@ -659,6 +661,7 @@ scm-lp-optimizer/
     ├── psi_balance_test.rs            # PSI 明細の収支
     ├── cost_summary_test.rs           # 総コストと内訳
     ├── fixed_costs_test.rs            # 固定の段取り時間・材料消費・発注費と、整数で解く週（MILP）
+    ├── setup_carryover_test.rs        # 週をまたぐ段取りの引き継ぎ（全列挙との比較を含む）
     ├── soft_limits_test.rs            # 能力拡張・最低稼働・最大在庫・安全在庫の数量指定（乱数検査を含む）
     ├── demand_priority_test.rs        # 需要区分・遅延・変動幅・費用が原因の欠品（乱数検査を含む）
     ├── logistics_test.rs              # 荷役・輸送手段・配分・処理日数（乱数検査を含む）

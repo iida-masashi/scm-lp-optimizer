@@ -305,7 +305,7 @@ fn assemble_response(
     let post = extract_postprocess_output(x, Some(lp), model, req);
     warnings.extend(post.warnings.iter().cloned());
 
-    let line_utilizations = compute_line_utilizations(&post.prod_raw, model, req, &solved.bottlenecks);
+    let line_utilizations = compute_line_utilizations(&post.prod_raw, &post.runs, model, req, &solved.bottlenecks);
     let transport_flows = compute_transport_flows(&post.ship_out, &post.lanes, x, lp, model, req);
     let (sku_psi_details, segments) = analytics::compute_psi_and_segments(
         &post.prod_raw,
@@ -313,6 +313,7 @@ fn assemble_response(
         &post.release_out,
         &post.ship_out,
         &post.lanes,
+        &post.runs,
         x,
         Some(lp),
         &post.substitution,

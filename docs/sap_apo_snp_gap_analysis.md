@@ -4,11 +4,11 @@
 
 `scm-lp-optimizer` は、多段階の在庫収支、BOM、リードタイム、ライン能力、保管能力、安全在庫、欠品コスト、生産ロットと段取りを扱えます。SNP オプティマイザの中核にあたる部分は備わっています。
 
-需要の優先順位、供給元の配分、荷役と輸送手段、期間別の条件、有効期限、製品の後継、部分計画にも対応しています。比較した50項目の内訳は、対応 35、一部 8、なし 7 です。
+需要の優先順位、供給元の配分、荷役と輸送手段、期間別の条件、有効期限、製品の後継、部分計画にも対応しています。比較した50項目の内訳は、対応 36、一部 8、なし 6 です。
 
 残る不足は次の2つに集中しています。
 
-1. **製法と段取り**: 代替 BOM、段取りの引き継ぎ、段取りの順序は扱えません。
+1. **製法と段取り**: 代替 BOM と段取りの順序は扱えません。
 2. **規模と計画の種類**: 分解、集約、日次の計画はありません。デプロイメントは、余った供給を下流へ押し出す配分に対応していません。
 
 比較の過程で見つかった既存機能の不具合は修正しました（[4章](#4-修正した不具合)）。
@@ -30,7 +30,7 @@
 | 段階 | 内容 | 実装 |
 | :--- | :--- | :--- |
 | 1. 前処理 | 週次軸の検証、供給元の決定、下流需要の伝播、安全在庫目標の計算 | `graph.rs`、`lp_model/builder.rs` |
-| 2. 定式化 | 拠点×品目×週ごとに生産 P、補充 R、在庫 I、欠品 U、発注 E、安全在庫不足 SS を変数にする | `lp_model/formulator.rs`、`objective.rs`、`balance.rs`、`capacity.rs`、`routes.rs`、`cost.rs`、`limits/`、`soft.rs`、`discrete.rs`、`demand.rs`、`sourcing.rs`、`logistics.rs`、`periods.rs`、`tiers.rs`、`shelf_life.rs`、`substitution.rs`、`freeze.rs` |
+| 2. 定式化 | 拠点×品目×週ごとに生産 P、補充 R、在庫 I、欠品 U、発注 E、安全在庫不足 SS を変数にする | `lp_model/formulator.rs`、`objective.rs`、`balance.rs`、`capacity.rs`、`routes.rs`、`cost.rs`、`limits/`、`soft.rs`、`discrete.rs`、`carryover.rs`、`demand.rs`、`sourcing.rs`、`logistics.rs`、`periods.rs`、`tiers.rs`、`shelf_life.rs`、`substitution.rs`、`freeze.rs` |
 | 3. 求解 | Clarabel 内点法（既定）、HiGHS 単体法、HiGHS MILP | `solver_clarabel.rs`、`solver_highs.rs`、`milp.rs` |
 | 4. 後処理 | ロット丸め（調達能力を含む） → 生産能力 → 上流供給 → 過剰在庫 → 週別の上限の順に調整 | `postprocess/` |
 | 5. 分析 | 総コストと内訳、稼働率、輸送量、PSI、需要区分別の充足、荷役、台数、配分、欠品の原因と対策案 | `analytics/`、`qa.rs` |
@@ -116,7 +116,7 @@ MILP は計算を速くするため、生産量などに理論上の上限を設
 | [C3](https://github.com/iida-masashi/scm-lp-optimizer/issues/20) | 輸送の最小ロット・整数ロット | 対応 | 経路ごとに MILP で厳密に扱う。配分の着地では、ロットを守って比率をペナルティ付きの目標にする（[4.2](#42-経路別の輸送ロット)）。LP では後処理で丸める | [Lot Size Planning][sap-03] |
 | [C4](https://github.com/iida-masashi/scm-lp-optimizer/issues/21) | 段取り費・固定の資源消費 | 対応 | MILP の `setup_cost` と `setup_time_hours`。段取り時間は、主ラインと代替ラインのうち使ったラインごとに計上する。段取り費は品目と週ごとに1回 | [Lot Size Planning][sap-03] |
 | [C5](https://github.com/iida-masashi/scm-lp-optimizer/issues/22) | 固定の材料消費 | 対応 | `bom.fixed_quantity`。生産する週ごとに1回消費する（MILP のみ） | [Optimization-Based Planning][sap-01] |
-| [C6](https://github.com/iida-masashi/scm-lp-optimizer/issues/23) | 期間またぎロット（段取り状態の引き継ぎ） | なし | 生産する週ごとに段取りを計上する | [Cross-Period Lot Size Planning][sap-04] |
+| [C6](https://github.com/iida-masashi/scm-lp-optimizer/issues/23) | 期間またぎロット（段取り状態の引き継ぎ） | 対応 | ラインの `setup_carryover`（MILP のみ）。段取りの費用・時間・材料消費は引き継ぐ間に1回、最小数量とロットは全週の合計に適用する。開始できる段取りはラインと週ごとに1回 | [Cross-Period Lot Size Planning][sap-04] |
 | [C7](https://github.com/iida-masashi/scm-lp-optimizer/issues/24) | 段取り順序依存 | なし | 段取りマトリクスがない | [Sequence-Dependent Lot-Size Planning][sap-05] |
 | [C8](https://github.com/iida-masashi/scm-lp-optimizer/issues/25) | 区分線形コスト（残業、数量割引） | 対応 | `cost_tiers` で週の数量の区間ごとに単価を変える。上がる単価は全ソルバー、下がる単価（数量割引）は MILP が計画に使う | [Optimization-Based Planning][sap-01] |
 | [C9](https://github.com/iida-masashi/scm-lp-optimizer/issues/26) | 固定調達費 | 対応 | `item_locations.fixed_procurement_cost`。発注する週ごとに1回かかる（MILP のみ） | [Lot Size Planning][sap-03] |
@@ -177,7 +177,7 @@ MILP は計算を速くするため、生産量などに理論上の上限を設
 
 | 順 | 項目 | 理由 | 変更の方向 |
 | :---: | :--- | :--- | :--- |
-| 1 | A2 代替製法、C6・C7 段取り | 業種によっては必須 | 対象業務を決めてから着手する |
+| 1 | A2 代替製法、C7 段取りの順序 | 業種によっては必須 | 対象業務を決めてから着手する |
 | 2 | E2 分解、E3 集約、E4 日次、E5 並列処理 | 規模や計画サイクルが決まらないと効果が分からない | 実データで計算時間を測ってから判断する |
 | 3 | C12 コストの自動生成、E8 デプロイメントのプッシュ配分、E9 PP/DS との連携 | 運用のしかたで必要な形が変わる | 計画業務の手順と連携先を決めてから着手する |
 

@@ -15,6 +15,7 @@ use crate::schema::{
 };
 
 use super::cost::{bom_factor, compute_value_added_costs};
+use super::carryover;
 use super::limits::{self, Limits};
 use super::discrete::{self, DiscreteWeeks};
 use super::demand;
@@ -218,6 +219,7 @@ pub fn build_lp_model(req: &OptimizeRequestPayload) -> Result<Option<LpModel>, O
         bom_fixed,
         fixed_order_cost,
         discrete: DiscreteWeeks::from_request(req),
+        carryover: Default::default(),
         bom_windows,
         transport_consumers: tr.consumers,
         edge_index: super::EdgeIndex::new(n, &tr.edges, &tr.edge_routes),
@@ -244,6 +246,7 @@ pub fn build_lp_model(req: &OptimizeRequestPayload) -> Result<Option<LpModel>, O
         legacy: req.config.legacy_openscm_parity,
         warnings,
     };
+    carryover::apply(&mut model, req)?;
     periods::apply(&mut model, req);
     freeze::apply(&mut model, req);
     let firm = build_firm_and_protected(&model);

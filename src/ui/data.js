@@ -19,7 +19,7 @@ const DATA_TABLES = [
     ['allocation_priority','i'], ['storage_capacity_uom','s'], ['inbound_handling_cost','n'], ['outbound_handling_cost','n']] },
   { key: 'lines', group: 'マスタ', label: '製造ライン', cols: [
     ['location','s','r'], ['line_id','s','r'], ['max_capacity','n','r'], ['available_hours_per_week','n'],
-    ['overtime_cost','n'], ['max_overtime','n'], ['min_usage','n'], ['min_usage_penalty','n']] },
+    ['overtime_cost','n'], ['max_overtime','n'], ['min_usage','n'], ['min_usage_penalty','n'], ['setup_carryover','b']] },
   { key: 'bom', group: 'マスタ', label: 'BOM', cols: [
     ['target_location','s','r'], ['parent_sku','s','r'], ['child_sku','s','r'], ['quantity','n','r'], ['fixed_quantity','n'], ['line_id','s'],
     ['rate_per_hour','n'], ['yield_rate','n'], ['scrap_rate','n'], ['valid_from','s'], ['valid_to','s']] },

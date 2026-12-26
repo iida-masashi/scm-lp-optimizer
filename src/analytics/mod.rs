@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use crate::lp_model::objective::unit_costs;
 use crate::lp_model::freeze::receipt_is_fixed;
 use crate::lp_model::{var_idx, FormulatedLp, LpModel, SLOT_I, SLOT_U};
-use crate::postprocess::{bom_out_qty, split_by_weight, transport_out_qty, Lanes, PairWeekKey, RequestLookup};
+use crate::postprocess::{bom_out_qty, split_by_weight, transport_out_qty, Lanes, PairWeekKey, RequestLookup, Runs};
 use crate::schema::{
     Bottleneck, ExpiredStock, LineSkuBreakdown, LineUtilizationRow, OptimizeRequestPayload, SkuPsiDetailRow,
     SubstitutionFlowRow, TransportFlowRow, TransportRouteRow,
@@ -30,6 +30,7 @@ fn round2(val: f64) -> f64 {
 /// Compute weekly production line utilization rows and SKU breakdowns.
 pub fn compute_line_utilizations(
     prod_raw: &HashMap<PairWeekKey, i64>,
+    runs: &Runs,
     model: &LpModel,
     req: &OptimizeRequestPayload,
     bottlenecks: &[Bottleneck],
@@ -60,7 +61,7 @@ pub fn compute_line_utilizations(
                 .get(&(loc.clone(), line_id.clone(), t))
                 .unwrap_or(&base_cap);
             let week = LineWeek { loc: &loc, line_id: &line_id, t, w, avail_hours, max_cap_qty, use_time_based };
-            rows.push(line_week_row(prod_raw, model, bottlenecks, &pairs, &week));
+            rows.push(line_week_row(prod_raw, runs, model, bottlenecks, &pairs, &week));
         }
     }
     rows
@@ -112,6 +113,7 @@ struct LineWeek<'a> {
 
 fn line_week_row(
     prod_raw: &HashMap<PairWeekKey, i64>,
+    runs: &Runs,
     model: &LpModel,
     bottlenecks: &[Bottleneck],
     pairs: &[usize],
@@ -120,7 +122,7 @@ fn line_week_row(
     let LineWeek { loc, line_id, t, w, avail_hours, max_cap_qty, use_time_based } = *lw;
     let mut used_qty: i64 = 0;
     let mut used_hours: f64 = 0.0;
-    let mut sku_items: Vec<(String, i64, f64)> = Vec::new();
+    let mut sku_items: Vec<(String, i64, f64, bool)> = Vec::new();
 
     for &p in pairs {
         let qty = *prod_raw.get(&(p, t)).unwrap_or(&0);
@@ -134,7 +136,7 @@ fn line_week_row(
         };
         used_qty += qty;
         used_hours += hrs;
-        sku_items.push((sku, qty, hrs));
+        sku_items.push((sku, qty, hrs, model.carries_setup(p, t) && runs.starts(prod_raw, p, t)));
     }
 
     // Share of the week's capacity, in hours or units depending on the line mode.
@@ -162,11 +164,12 @@ fn line_week_row(
 
     let sku_breakdown = sku_items
         .into_iter()
-        .map(|(sku, q, h)| LineSkuBreakdown {
+        .map(|(sku, q, h, setup_start)| LineSkuBreakdown {
             sku,
             production_qty: q,
             used_hours: round2(h),
             share_pct: round2(share_of(h, q as f64)),
+            setup_start,
         })
         .collect();
 
@@ -288,18 +291,27 @@ fn scope_draws(
     prod_raw: &HashMap<PairWeekKey, i64>,
     ship_out: &HashMap<PairWeekKey, i64>,
     lanes: &Lanes,
+    runs: &Runs,
     p: usize,
     t: usize,
 ) -> f64 {
-    let made: HashMap<PairWeekKey, i64> =
-        prod_raw.iter().filter(|(cell, _)| !model.protected_p.contains(cell)).map(|(&cell, &q)| (cell, q)).collect();
+    let planned = |parent: usize, tp: usize| !model.protected_p.contains(&(parent, tp));
+    let made = |parent: usize, tp: usize| prod_raw.get(&(parent, tp)).copied().unwrap_or(0) as f64;
+    let components: f64 =
+        model.bom_draws(p, t).into_iter().filter(|d| planned(d.0, d.1)).map(|(parent, tp, qty)| qty * made(parent, tp)).sum();
+    let per_run: f64 = model
+        .bom_fixed_draws(p, t)
+        .into_iter()
+        .filter(|d| planned(d.0, d.1) && runs.starts(prod_raw, d.0, d.1))
+        .map(|d| d.2)
+        .sum();
     let shipped: f64 = lanes
         .legs(model, p, t)
         .iter()
         .filter(|leg| !receipt_is_fixed(model, leg.dst, leg.td))
         .map(|leg| lanes.qty(leg, ship_out))
         .sum();
-    bom_out_qty(model, &made, p, t) + shipped
+    components + per_run + shipped
 }
 
 /// The rows of `substitution_flows`.
@@ -332,7 +344,7 @@ pub fn compute_sku_psi_details(
     model: &LpModel,
     req: &OptimizeRequestPayload,
 ) -> Vec<SkuPsiDetailRow> {
-    compute_psi_and_segments(prod_raw, replen_out, release_out, ship_out, lanes, x, None, &[], model, req).0
+    compute_psi_and_segments(prod_raw, replen_out, release_out, ship_out, lanes, &Runs::default(), x, None, &[], model, req).0
 }
 
 /// [`compute_sku_psi_details`] plus what each demand segment gets.
@@ -343,6 +355,7 @@ pub fn compute_psi_and_segments(
     release_out: &HashMap<PairWeekKey, i64>,
     ship_out: &HashMap<PairWeekKey, i64>,
     lanes: &Lanes,
+    runs: &Runs,
     x: &[f64],
     lp: Option<&FormulatedLp>,
     substitution: &[Vec<f64>],
@@ -386,7 +399,7 @@ pub fn compute_psi_and_segments(
 
             let mut expired = model.projected_expiries.as_ref().map_or(0.0, |e| e[p][t]);
             let sales_qty = model.fact(p, t).map(|f| f.sales_qty).unwrap_or(0.0);
-            let bom_demand = bom_out_qty(model, prod_raw, p, t);
+            let bom_demand = bom_out_qty(model, prod_raw, runs, p, t);
             let transport_out = transport_out_qty(model, lanes, ship_out, p, t);
 
             let prod_request = match requests.get(&pair.location, &pair.sku, w) {
@@ -403,7 +416,7 @@ pub fn compute_psi_and_segments(
                 used_for_others += if e.used == p { e.ratio * f[t] } else { 0.0 };
             }
             let external = if model.freeze.unlimited.contains(&p) {
-                scope_draws(model, prod_raw, ship_out, lanes, p, t)
+                scope_draws(model, prod_raw, ship_out, lanes, runs, p, t)
             } else {
                 0.0
             };

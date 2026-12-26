@@ -5,15 +5,17 @@ use std::collections::HashMap;
 use crate::lp_model::LpModel;
 
 use super::lanes::Lanes;
-use super::PairWeekKey;
+use super::{PairWeekKey, Runs};
 
 /// For lot-sized production, remove whole lots while the projected ending inventory stays above
 /// `safety_stock_target * buffer_ratio` (never below 0 within the week, never a firmed cell).
+#[allow(clippy::too_many_arguments)]
 pub fn clip_excess_inventory(
     prod_raw: &mut HashMap<PairWeekKey, i64>,
     replen_out: &HashMap<PairWeekKey, i64>,
     ship_out: &HashMap<PairWeekKey, i64>,
     lanes: &Lanes,
+    runs: &Runs,
     model: &LpModel,
     default_buffer_ratio: f64,
     extra_out: &[Vec<f64>],
@@ -35,7 +37,7 @@ pub fn clip_excess_inventory(
             let extra = extra_out.get(p).map_or(0.0, |e| e[t]);
             let sales = model.fact(p, t).map(|r| r.sales_qty).unwrap_or(0.0) + extra;
             let transport_out = transport_out_qty(model, lanes, ship_out, p, t);
-            let bom_out = bom_out_qty(model, prod_raw, p, t);
+            let bom_out = bom_out_qty(model, prod_raw, runs, p, t);
             let mut replen = *replen_out.get(&(p, t)).unwrap_or(&0) as f64;
             if let Some(ref rec) = model.receipts {
                 replen += rec[p][t];
@@ -112,13 +114,19 @@ pub(crate) fn transport_out_qty(
 }
 
 /// Component quantity BOM parents draw on supplier `p` in week `t`.
-pub(crate) fn bom_out_qty(model: &LpModel, prod_raw: &HashMap<PairWeekKey, i64>, p: usize, t: usize) -> f64 {
+pub(crate) fn bom_out_qty(
+    model: &LpModel,
+    prod_raw: &HashMap<PairWeekKey, i64>,
+    runs: &Runs,
+    p: usize,
+    t: usize,
+) -> f64 {
     let mut out = 0.0;
     for (parent_p, tp, qty) in model.bom_draws(p, t) {
         out += qty * (*prod_raw.get(&(parent_p, tp)).unwrap_or(&0) as f64);
     }
     for (parent_p, tp, qty) in model.bom_fixed_draws(p, t) {
-        if *prod_raw.get(&(parent_p, tp)).unwrap_or(&0) > 0 {
+        if runs.starts(prod_raw, parent_p, tp) {
             out += qty;
         }
     }

@@ -7,6 +7,7 @@ mod excess_clip;
 mod lanes;
 mod limit_clip;
 mod rounding;
+mod runs;
 mod transport_clip;
 
 use std::collections::HashMap;
@@ -22,6 +23,7 @@ mod substitution;
 pub use lanes::Lanes;
 pub(crate) use lanes::split_by_weight;
 pub use rounding::round_lp_solution;
+pub use runs::Runs;
 pub use transport_clip::clip_transport_to_supply;
 
 pub type PairWeekKey = (usize, usize);
@@ -39,6 +41,8 @@ pub struct PostprocessOutput {
     pub ship_out: HashMap<PairWeekKey, i64>,
     /// Per-lane shipments of destinations planned per route.
     pub lanes: Lanes,
+    /// Production runs on lines that keep their setup.
+    pub runs: Runs,
     /// Demand covered per edge of `model.substitution` and week.
     pub substitution: Vec<Vec<f64>>,
     pub warnings: Vec<ModelWarning>,
@@ -60,6 +64,7 @@ pub fn extract_postprocess_output(
         rounding::clip_procurement_to_capacity(model, &mut replen_out, &mut release_out, &mut warnings);
     }
     rounding::restore_firmed_cells(model, &mut prod_raw, &mut replen_out, &mut release_out);
+    let runs = Runs::new(x, lp, model);
     if model.production_capacity_on {
         let lp_use = capacity_clip::LpUse::new(x, lp, model);
         capacity_clip::clip_with_lp_use(&mut prod_raw, model, &lp_use);
@@ -69,8 +74,16 @@ pub fn extract_postprocess_output(
     let mut lanes = Lanes::build(x, lp, model, &mut ship_out, &mut replen_out);
     let mut supply_warnings = Vec::new();
     let extra_out = substitution::extra_outflow(x, lp, model);
-    clip_transport_to_supply(&mut prod_raw, &mut replen_out, &mut ship_out, &mut lanes, x, model, &mut supply_warnings);
-    clip_excess_inventory(&mut prod_raw, &replen_out, &ship_out, &lanes, model, DEFAULT_EXCESS_BUFFER_RATIO, &extra_out);
+    let mut fit_to_supply = |prod_raw: &mut _, replen_out: &mut _, ship_out: &mut _, lanes: &mut _| {
+        supply_warnings.clear();
+        clip_transport_to_supply(prod_raw, replen_out, ship_out, lanes, &runs, x, model, &mut supply_warnings);
+    };
+    fit_to_supply(&mut prod_raw, &mut replen_out, &mut ship_out, &mut lanes);
+    clip_excess_inventory(&mut prod_raw, &replen_out, &ship_out, &lanes, &runs, model, DEFAULT_EXCESS_BUFFER_RATIO, &extra_out);
+    // Cutting a run to whole lots can leave its consumers short, and that can cut other runs.
+    while runs.cut_to_lots(model, &mut prod_raw) {
+        fit_to_supply(&mut prod_raw, &mut replen_out, &mut ship_out, &mut lanes);
+    }
     let mut limit_warnings = Vec::new();
     let loaded = if crate::lp_model::discrete::is_milp(req) { limit_clip::planned_vehicles(x, lp, model) } else { Vec::new() };
     let handling = model.handling.iter().any(|h| h.cap.iter().any(Option::is_some));
@@ -83,6 +96,7 @@ pub fn extract_postprocess_output(
             release_out: &mut release_out,
             ship_out: &mut ship_out,
             lanes: &mut lanes,
+            runs: &runs,
             lp,
             loaded,
             extra_out: &extra_out,
@@ -92,7 +106,7 @@ pub fn extract_postprocess_output(
     warnings.append(&mut supply_warnings);
     warnings.append(&mut limit_warnings);
 
-    let substitution = substitution::plan_flows(x, lp, model, &prod_raw, &replen_out, &ship_out, &lanes);
+    let substitution = substitution::plan_flows(x, lp, model, &prod_raw, &replen_out, &ship_out, &lanes, &runs);
     let (updated_facts, edits) =
         write_back_facts_and_edits(model, req, &prod_raw, &replen_out, &release_out);
 
@@ -104,6 +118,7 @@ pub fn extract_postprocess_output(
         release_out,
         ship_out,
         lanes,
+        runs,
         substitution,
         warnings,
     }
