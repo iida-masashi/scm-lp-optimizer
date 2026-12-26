@@ -590,7 +590,7 @@
 
 **`lot_sizing`**: 輸送のロットは経路ごとに決まるので、`transport_routes` の行に指定します。`item_locations` の行の値は、生産と調達だけに使います。
 
-**`usage: "manual"`**: 緊急時だけ使うラインや経路を登録しておくための指定です。計画には使わず、欠品した品目に該当する行があれば警告 `manual_source_could_help` を返します。経路がすべて `manual` の納品先には、確定済みの補充数量と入荷予定だけが届きます。ほかに生産も調達の設定もなければ欠品にし、調達には置き換えません。
+**`usage: "manual"`**: 緊急時だけ使うラインや経路を登録しておくための指定です。計画には使わず、欠品した品目か、その供給元（使っている経路と BOM をさかのぼった先）に該当する行があれば、警告 `manual_source_could_help` を返します。経路がすべて `manual` の納品先には、確定済みの補充数量と入荷予定だけが届きます。ほかに生産も調達の設定もなければ欠品にし、調達には置き換えません。
 
 **`prebuild_max_weeks`**: 週末の在庫の上限は、先の `n` 週の需要と安全在庫の合計です。
 
@@ -611,13 +611,13 @@
 | `facts` | `Vec<FactRow>` | 最適化された `production_qty`, `replenishment_qty`, `order_release_qty`, `production_request`, `replenishment_request` を書き戻した全ファクト行 |
 | `edits` | `Vec<PlanEditRow>` | 入力から変化があったセルの差分（`location`, `sku`, `week_start` と上記5数量） |
 | `bottlenecks` | `Vec<Bottleneck>` | バインドしている能力制約（`description`, `marginal_value`） |
-| `line_utilizations` | `Vec<LineUtilizationRow>` | ライン×週の稼働率、使用数量・時間、`shadow_price`、品目内訳（`setup_carryover` のラインでは、段取りを始めた週に `setup_start: true`）。能力を拡張した週は稼働率が 100% を超える。使用時間と稼働率に段取り時間は含まない |
+| `line_utilizations` | `Vec<LineUtilizationRow>` | ライン×週の稼働率、使用数量・時間、`shadow_price`、品目内訳（`setup_carryover` のラインでは、段取りを始めた週に `setup_start: true`）。能力を拡張した週は稼働率が 100% を超える。使用時間と稼働率に段取り時間は含まない。項目は 4.4 |
 | `capacity_deviations` | `Vec<CapacityDeviationRow>` | 能力の拡張（`overtime`）、保管能力の超過（`storage_overflow`）、最低稼働の未達（`min_usage_shortfall`）。拠点・ライン・週ごとの量（`qty`、単位は `unit`）と費用（`cost`） |
 | `transport_flows` | `Vec<TransportFlowRow>` | 出荷週・到着週・数量・単価・金額。着地の入荷量を、計画で使った経路に配分する（動的調達は LP の経路別輸送量、それ以外はクォータ比率。単一調達で選ばれなかった経路は 0） |
-| `sku_psi_details` | `Vec<SkuPsiDetailRow>` | 拠点×品目×週の期首・入荷・需要・出荷・期末在庫（`ending_inv`）、安全在庫、欠品。LP の在庫収支と同じ式で計算する：初期ロットの期限切れ見込みは `expired_qty` として在庫から引き、計画開始前に発注した確定購買の入荷は `procurement_in_qty` に入れる。`backorder_skus` の品目は未充足を `backlog_qty`（週末時点の受注残）として翌週へ繰り越し、`shortage_qty` も受注残と同じ値になる。`max_delay_weeks` を過ぎて納入をあきらめた量は `lost_qty`。`shortage_qty` は応答で返す最終計画の欠品、`lp_shortage_qty` はロット丸めの前の解の欠品で、欠品の週がずれることがある。最大在庫を超えた量は `excess_inventory_qty`。期限切れと代替、部分計画の列は 3.5・3.21・3.22 |
-| `root_causes` | `Vec<RootCauseDiagnostic>` | 欠品・安全在庫割れの原因と対策案 |
+| `sku_psi_details` | `Vec<SkuPsiDetailRow>` | 拠点×品目×週の期首・入荷・需要・出荷・期末在庫（`ending_inv`）、安全在庫、欠品。LP の在庫収支と同じ式で計算する：初期ロットの期限切れ見込みは `expired_qty` として在庫から引き、計画開始前に発注した確定購買の入荷は `procurement_in_qty` に入れる。`backorder_skus` の品目は未充足を `backlog_qty`（週末時点の受注残）として翌週へ繰り越し、`shortage_qty` も受注残と同じ値になる。`max_delay_weeks` を過ぎて納入をあきらめた量は `lost_qty`。`shortage_qty` は応答で返す最終計画の欠品、`lp_shortage_qty` はロット丸めの前の解の欠品で、欠品の週がずれることがある。最大在庫を超えた量は `excess_inventory_qty`。期限切れと代替、部分計画の列は 3.5・3.21・3.22。項目は 4.5 |
+| `root_causes` | `Vec<RootCauseDiagnostic>` | 欠品・安全在庫割れの原因と対策案。項目は 4.6 |
 | `warnings` | `Vec<ModelWarning>` | `code`, `location?`, `sku?`, `week?`, `message` |
-| `alt_line_usage` | `Vec<AltLineUsageRow>` | 代替ラインへの割当内訳（計画列には保存されない） |
+| `alt_line_usage` | `Vec<AltLineUsageRow>` | 代替ラインへの割当内訳（ロットに丸める前のソルバーの解。計画列には保存されない）。最終計画の内訳は `line_utilizations` |
 | `demand_fulfillment` | `Vec<DemandFulfillmentRow>` | 需要区分ごとの需要・納入（`delivered_qty`）・未納（`shortage_qty`）・あきらめた量（`lost_qty`）。区分か `max_delay_weeks` を使う品目だけ |
 | `handling_loads` | `Vec<HandlingLoadRow>` | 荷役の能力か費用のある拠点の、週ごとの入庫・出庫と能力 |
 | `vehicle_usage` | `Vec<VehicleUsageRow>` | 区間・出荷週・車種ごとの台数、区間の積載量、積載能力、固定費 |
@@ -685,7 +685,7 @@
 | `milp_only_setting` | 固定の材料消費、発注の固定費、下がる単価（`cost_tiers`）、段取りの引き継ぎ（`setup_carryover`）のどれかが設定されているが、LP のソルバーなので計画に使っていない |
 | `setup_item_not_on_line` | `lines.setup_item` の品目をそのラインで生産しないため、どの品目にも最初の段取りを計上した |
 | `cheaper_route_not_used` | リードタイムが最短の経路だけを使っているが、より安い経路がある。`dynamic_sourcing` を `true` に、またはその品目の `sourcing_mode` を `"dynamic"` にすると費用で選ぶ |
-| `manual_source_could_help` | 欠品した品目に、`usage: "manual"` の経路または代替ラインがある。使えば必ず減るとは限らない（計算し直して確かめてはいない） |
+| `manual_source_could_help` | 欠品した品目か、その供給元（経路と BOM の上流）に、`usage: "manual"` の経路または代替ラインがある。`location` と `sku` はその行の納品先または生産拠点と品目。使えば必ず減るとは限らない（計算し直して確かめてはいない） |
 | `prebuild_limit_exceeded` | 確定数量やロットの丸めのために、在庫が `prebuild_max_weeks` の上限を超えた |
 | `class_factor_ignored` | 利益最大化のため、需要区分の `shortage_penalty_factor` を使っていない |
 | `quota_not_applied` / `lead_time_not_applied` / `cost_tier_not_applied` | 対象の生産・経路・調達が計画にないため、行を無視した |
@@ -695,7 +695,7 @@
 | `uom_factor_missing` | 輸送能力の単位の換算係数がなく、1 個を 1 単位として数えた |
 | `firm_draw_exceeds_supply` | 確定した引当が供給を超える |
 | `fixed_quantity_without_source` | 計画の対象外に固定した数量に、対応する生産・輸送・調達の設定がない |
-| `alt_line_split_not_persisted` | 代替ラインの内訳は計画列に保存されない |
+| `alt_line_split_not_persisted` | 代替ラインの内訳は計画列に保存されない。最終計画の内訳は `line_utilizations`、丸める前の割当は `alt_line_usage` |
 | `lane_split_not_persisted` | 輸送ルートの内訳は計画列に保存されない |
 | `missing_cost_master` | 利益最大化で必要な項目がなく、既定値で代用した |
 | `mixed_cost_basis` | BOM の親子で `variable_cost` と `cost` が混在している |
@@ -703,6 +703,43 @@
 | `shortage_penalty_below_safety_stock` | 品目の `shortage_penalty` が `ss_violation_penalty` より小さく、需要より安全在庫が優先されることがある |
 
 ---
+
+### 4.4 ライン別の稼働率 (`line_utilizations`)
+
+| フィールド名 | 説明 |
+| :--- | :--- |
+| `location` / `line_id` / `week_start` | 拠点、ライン、週 |
+| `capacity_mode` | 稼働率の基準。`"hours"`（時間）または `"quantity"`（数量） |
+| `used_quantity` / `max_capacity_quantity` | このラインで作る数量 / 数量の能力 |
+| `used_hours` / `available_hours` | 使用時間 / 稼働可能時間 |
+| `utilization_pct` | 稼働率（%） |
+| `is_bottleneck` | 能力の上限に達している |
+| `shadow_price` | 能力を1単位増やしたときの目的関数の変化の大きさ |
+| `sku_breakdown` | 品目別の `production_qty`、`used_hours`、`share_pct`（能力に占める割合）、`setup_start`、`alternate`（このラインがその品目の代替ラインなら `true`。`setup_start` と `alternate` は `true` のときだけ出力） |
+
+代替ラインで作る分は、主ラインではなく代替ラインの行に入ります。使用時間と稼働率は `efficiency_rate` で割り増すので、数量の基準でも `used_quantity / max_capacity_quantity` より高くなります。
+
+### 4.5 PSI 明細 (`sku_psi_details`)
+
+| フィールド名 | 説明 |
+| :--- | :--- |
+| `opening_inv` / `ending_inv` | 期首在庫 / 期末在庫 |
+| `production_qty` / `transport_in_qty` / `procurement_in_qty` / `scheduled_receipt_qty` | 生産、輸送、調達、入荷予定による入庫 |
+| `order_release_qty` | その週に出す発注量 |
+| `sales_demand_qty` / `bom_demand_qty` / `transport_out_qty` | 販売需要、親品目の生産での消費、他拠点への出荷 |
+| `safety_stock_target` / `safety_stock_deficit` | 安全在庫の目標 / 不足 |
+| `can_produce` / `can_replenish` / `can_procure` | 生産、拠点間の補充、外部調達ができるか |
+| `line_id` | 主ライン |
+
+### 4.6 原因診断 (`root_causes`)
+
+| フィールド名 | 説明 |
+| :--- | :--- |
+| `issue_type` / `severity` | `"shortage"`（欠品）は `"critical"`、`"safety_stock_deficit"`（安全在庫割れ）は `"warning"` |
+| `shortage_qty` / `ss_deficit_qty` | 欠品量 / 安全在庫の不足量 |
+| `primary_cause` / `narrative` | 主因 / 説明文 |
+| `factors` | 原因をたどった順の一覧。`step`、`category`、対象（`location`、`target_id`、`week_start`）、`summary`、数値（`metric_label`、`metric_value`、`limit_value`） |
+| `actions` | 対策案。`action_type`、`label`、`description`、対象（`target_location`、`target_id`、`week_start`）、増やす量 `recommended_delta`、変更後の値 `new_value` |
 
 ## 追加の入力テーブルと互換性
 

@@ -19,7 +19,7 @@ mod plan;
 
 pub use costs::{compute_cost_summary, ReportedPlan};
 pub use demand::{demand_fulfillment, SegmentWeek};
-pub use deviations::compute_capacity_deviations;
+pub use deviations::{alternate_production, compute_capacity_deviations};
 pub use diagnosis::compute_root_causes;
 pub use logistics::{handling_loads, sourcing_shares, vehicle_usage};
 pub use plan::PlanView;
@@ -28,9 +28,11 @@ fn round2(val: f64) -> f64 {
     (val * 100.0).round() / 100.0
 }
 
-/// Compute weekly production line utilization rows and SKU breakdowns.
+/// Compute weekly production line utilization rows and SKU breakdowns. `alternate` is the part of the
+/// production made on alternate lines ([`alternate_production`]).
 pub fn compute_line_utilizations(
     prod_raw: &HashMap<PairWeekKey, i64>,
+    alternate: &HashMap<(usize, usize), f64>,
     runs: &Runs,
     model: &LpModel,
     req: &OptimizeRequestPayload,
@@ -62,7 +64,7 @@ pub fn compute_line_utilizations(
                 .get(&(loc.clone(), line_id.clone(), t))
                 .unwrap_or(&base_cap);
             let week = LineWeek { loc: &loc, line_id: &line_id, t, w, avail_hours, max_cap_qty, use_time_based };
-            rows.push(line_week_row(prod_raw, runs, model, bottlenecks, &pairs, &week));
+            rows.push(line_week_row(prod_raw, alternate, runs, model, bottlenecks, &pairs, &week));
         }
     }
     rows
@@ -115,8 +117,19 @@ struct LineWeek<'a> {
     use_time_based: bool,
 }
 
+/// An item on a line in one week. `load` is `qty` in the capacity's units: more where the line is less efficient.
+struct LineItem {
+    p: usize,
+    qty: i64,
+    load: f64,
+    hours: f64,
+    setup_start: bool,
+    alternate: bool,
+}
+
 fn line_week_row(
     prod_raw: &HashMap<PairWeekKey, i64>,
+    alternate: &HashMap<(usize, usize), f64>,
     runs: &Runs,
     model: &LpModel,
     bottlenecks: &[Bottleneck],
@@ -124,24 +137,43 @@ fn line_week_row(
     lw: &LineWeek<'_>,
 ) -> LineUtilizationRow {
     let LineWeek { loc, line_id, t, w, avail_hours, max_cap_qty, use_time_based } = *lw;
-    let mut used_qty: i64 = 0;
-    let mut used_hours: f64 = 0.0;
-    let mut sku_items: Vec<(String, i64, f64, bool)> = Vec::new();
-
-    for &p in pairs {
-        let qty = *prod_raw.get(&(p, t)).unwrap_or(&0);
-        let sku = model.all_pairs[p].sku.clone();
-        let hrs = if let Some(hours) = model.hours_per_unit(p, t) {
-            (qty as f64) * hours
+    // Hours that `load` units of `p` take.
+    let hours_of = |p: usize, load: f64| -> f64 {
+        if let Some(hours) = model.hours_per_unit(p, t) {
+            load * hours
         } else if max_cap_qty > 0.0 && avail_hours > 0.0 {
-            (qty as f64) * (avail_hours / max_cap_qty)
+            load * (avail_hours / max_cap_qty)
         } else {
             0.0
-        };
-        used_qty += qty;
-        used_hours += hrs;
-        sku_items.push((sku, qty, hrs, model.carries_setup(p, t) && runs.starts(prod_raw, p, t)));
+        }
+    };
+    let edges = || model.alt_line_edges.iter().enumerate();
+    let made_on = |e: usize| alternate.get(&(e, t)).copied().unwrap_or(0.0);
+    let mut items: Vec<LineItem> = Vec::new();
+    for &p in pairs {
+        let elsewhere = || edges().filter(|(_, edge)| edge.p == p).map(|(e, _)| made_on(e));
+        let made = *prod_raw.get(&(p, t)).unwrap_or(&0);
+        let load = made as f64 - elsewhere().sum::<f64>();
+        items.push(LineItem {
+            p,
+            qty: made - elsewhere().map(|q| q.round() as i64).sum::<i64>(),
+            load,
+            hours: hours_of(p, load),
+            setup_start: model.carries_setup(p, t) && runs.starts(prod_raw, p, t),
+            alternate: false,
+        });
     }
+    for (e, edge) in edges().filter(|(_, edge)| edge.location == loc && edge.alt_line == line_id) {
+        let qty = made_on(e);
+        if qty > 0.0 {
+            let load = qty / edge.efficiency;
+            let hours = hours_of(edge.p, load);
+            items.push(LineItem { p: edge.p, qty: qty.round() as i64, load, hours, setup_start: false, alternate: true });
+        }
+    }
+    let used_qty: i64 = items.iter().map(|i| i.qty).sum();
+    let used_hours: f64 = items.iter().map(|i| i.hours).sum();
+    let used_load: f64 = items.iter().map(|i| i.load).sum();
 
     // Share of the week's capacity, in hours or units depending on the line mode.
     let share_of = |hours: f64, qty: f64| -> f64 {
@@ -153,7 +185,7 @@ fn line_week_row(
             0.0
         }
     };
-    let util_pct = share_of(used_hours, used_qty as f64);
+    let util_pct = share_of(used_hours, used_load);
 
     let descs = [
         format!("Line Time Capacity at {loc} ({line_id}) in Week {w}"),
@@ -166,14 +198,15 @@ fn line_week_row(
         .map(|b| b.marginal_value.abs())
         .unwrap_or(0.0);
 
-    let sku_breakdown = sku_items
+    let sku_breakdown = items
         .into_iter()
-        .map(|(sku, q, h, setup_start)| LineSkuBreakdown {
-            sku,
-            production_qty: q,
-            used_hours: round2(h),
-            share_pct: round2(share_of(h, q as f64)),
-            setup_start,
+        .map(|i| LineSkuBreakdown {
+            sku: model.all_pairs[i.p].sku.clone(),
+            production_qty: i.qty,
+            used_hours: round2(i.hours),
+            share_pct: round2(share_of(i.hours, i.load)),
+            setup_start: i.setup_start,
+            alternate: i.alternate,
         })
         .collect();
 

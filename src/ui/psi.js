@@ -223,6 +223,11 @@ function renderPsiScreen() {
               ${rows.map(r => fmtCell(r.shortage_qty, 'val-danger')).join('')}
               <td class="val-danger">${sumOf(r => r.shortage_qty).toLocaleString()}</td>
             </tr>`}
+            ${has(r => r.lost_qty) ? `<tr>
+              <td class="left">└ 最大遅延を過ぎて納入を断念 (Lost)</td>
+              ${rows.map(r => fmtCell(r.lost_qty || 0, 'val-danger')).join('')}
+              <td class="val-danger">${sumOf(r => r.lost_qty || 0).toLocaleString()}</td>
+            </tr>` : ''}
           </tbody>
         </table>
       </div>

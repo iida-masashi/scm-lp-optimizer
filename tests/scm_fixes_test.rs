@@ -2,6 +2,7 @@
 //! PL-A -> DC (LT 1, cost 5) and PL-B -> DC (LT 2, cost 1), no quota, both plants hold 1000 units,
 //! DC sells 100 in weeks 3 and 4. The single-source rule picks PL-A (shortest lead time).
 
+use crate::common;
 use scm_lp_optimizer::run_optimization;
 use scm_lp_optimizer::schema::{OptimizeRequestPayload, OptimizeResponsePayload};
 use serde_json::json;
@@ -141,5 +142,36 @@ fn dynamic_sourcing_psi_shows_every_source() {
         }
         let shortage: f64 = resp.sku_psi_details.iter().map(|r| r.shortage_qty).sum();
         assert_eq!(shortage, 0.0, "{solver}: no shortage");
+    }
+}
+
+/// What an alternate line makes counts there, with its efficiency, and not on the primary line.
+#[test]
+fn utilization_follows_the_line_that_makes_the_item() {
+    for solver in common::all_solvers() {
+        for rate in [json!(null), json!(2.0)] {
+            let facts = [("RAW", [0.0; 2]), ("A", [130.0, 90.0]), ("B", [10.0; 2])].map(|(sku, sales)| common::facts("P", sku, &sales)).concat();
+            let r = common::run(&json!({
+                "config": {"solver": solver},
+                "facts": facts,
+                "lines": [{"location": "P", "line_id": "L1", "max_capacity": 100.0, "available_hours_per_week": 50.0},
+                          {"location": "P", "line_id": "L2", "max_capacity": 100.0, "available_hours_per_week": 50.0}],
+                "bom": [{"target_location": "P", "parent_sku": "A", "child_sku": "RAW", "quantity": 1.0, "line_id": "L1", "rate_per_hour": rate},
+                        {"target_location": "P", "parent_sku": "B", "child_sku": "RAW", "quantity": 1.0, "line_id": "L2", "rate_per_hour": rate}],
+                "line_eligibility": [{"location": "P", "sku": "A", "line_id": "L2", "efficiency_rate": 0.5}]
+            }));
+            let line = |id: &str| r.line_utilizations.iter().filter(|u| u.line_id == id).collect::<Vec<_>>();
+            let (l1, l2) = (line("L1"), line("L2"));
+            let case = format!("{solver} {rate}: {:?}", r.line_utilizations);
+            // Week 1: 30 of the 130 go to L2, which needs twice the time, on top of the 10 of B.
+            assert_eq!((l1[0].used_quantity, l2[0].used_quantity), (100, 40), "{case}");
+            assert!((l1[0].utilization_pct - 100.0).abs() < 0.1 && (l2[0].utilization_pct - 70.0).abs() < 0.1, "{case}");
+            let moved: Vec<_> = l2[0].sku_breakdown.iter().filter(|b| b.alternate).map(|b| (b.sku.as_str(), b.production_qty)).collect();
+            assert_eq!(moved, [("A", 30)], "{case}");
+            // Week 2 fits the primary line.
+            assert_eq!((l1[1].used_quantity, l2[1].used_quantity), (90, 10), "{case}");
+            assert!(l2[1].sku_breakdown.iter().all(|b| !b.alternate), "{case}");
+            assert!(!l2[1].is_bottleneck, "{case}");
+        }
     }
 }

@@ -102,9 +102,7 @@ async function runOptimization() {
     return;
   }
 
-  currentRequest.config = currentRequest.config || {};
-  currentRequest.config.solver = document.getElementById('solverSelect').value;
-  currentRequest.config.profit_maximization = document.getElementById('objectiveSelect').value === 'profit';
+  readSelectors(currentRequest);
   const missing = findMissingRequired(currentRequest);
   if (missing) {
     alert('必須項目が未入力です: ' + missing);

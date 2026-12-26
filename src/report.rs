@@ -1,6 +1,6 @@
 //! Solution-level warnings and side tables that are not part of the written-back plan.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::lp_model::{var_idx, FormulatedLp, LpModel, SLOT_E, SLOT_P, SLOT_R};
 use crate::lp_model::options::is_manual;
@@ -28,14 +28,14 @@ pub fn persistence_warnings(model: &LpModel, alt_line_usage: &[AltLineUsageRow])
     if !alt_line_usage.is_empty() {
         out.push(warning(
             "alt_line_split_not_persisted",
-            "代替ラインへの割当は計画列に保存されません。内訳は alt_line_usage を参照してください。",
+            "代替ラインへの割当は計画列に保存されません。最終計画の内訳は line_utilizations（ライン別の稼働率）、丸める前の割当は alt_line_usage を参照してください。",
         ));
     }
     out
 }
 
-/// Items that run short although a source of theirs is listed with `usage: manual`. The plan is not solved
-/// again, so the source may still not help.
+/// Sources listed with `usage: manual` for an item that runs short, or for what supplies it: along the routes
+/// in use and through the BOM. The plan is not solved again, so the source may still not help.
 pub fn manual_source_warnings(model: &LpModel, req: &OptimizeRequestPayload, psi: &[SkuPsiDetailRow]) -> Vec<ModelWarning> {
     let mut sources: BTreeMap<(&str, &str), Vec<String>> = BTreeMap::new();
     for r in req.transport_routes.iter().filter(|r| is_manual(r.usage)) {
@@ -47,23 +47,47 @@ pub fn manual_source_warnings(model: &LpModel, req: &OptimizeRequestPayload, psi
             sources.entry((&e.location, &e.sku)).or_default().push(format!("ライン {}", e.line_id));
         }
     }
-    let short: HashSet<(&str, &str)> = psi
+    if sources.is_empty() {
+        return Vec::new();
+    }
+    let mut feeds: HashMap<(&str, &str), Vec<(&str, &str)>> = HashMap::new();
+    for r in req.transport_routes.iter().filter(|r| !is_manual(r.usage)) {
+        feeds.entry((&r.to_location, &r.sku)).or_default().push((&r.from_location, &r.sku));
+    }
+    for b in &req.bom {
+        feeds.entry((&b.target_location, &b.parent_sku)).or_default().push((&b.target_location, &b.child_sku));
+    }
+    let short: BTreeSet<(&str, &str)> = psi
         .iter()
         .filter(|r| r.shortage_qty > 1e-4 || r.lost_qty > 1e-4)
         .map(|r| (r.location.as_str(), r.sku.as_str()))
         .collect();
-    sources
+    // The short items that each source could help.
+    let mut helps: BTreeMap<(&str, &str), Vec<String>> = BTreeMap::new();
+    for &item in &short {
+        let (mut seen, mut open) = (HashSet::from([item]), vec![item]);
+        while let Some(at) = open.pop() {
+            if sources.contains_key(&at) {
+                helps.entry(at).or_default().push(format!("{} / {}", item.0, item.1));
+            }
+            open.extend(feeds.get(&at).into_iter().flatten().copied().filter(|&next| seen.insert(next)));
+        }
+    }
+    helps
         .into_iter()
-        .filter(|(key, _)| short.contains(key))
-        .map(|((location, sku), names)| ModelWarning {
-            code: "manual_source_could_help".to_string(),
-            location: Some(location.to_string()),
-            sku: Some(sku.to_string()),
-            week: None,
-            message: format!(
-                "欠品がありますが、usage: manual の供給元（{}）は計画に使っていません。使ってよければ usage を auto にしてください。",
-                names.join("、")
-            ),
+        .map(|((location, sku), items)| {
+            let more = if items.len() > 3 { format!(" ほか{}件", items.len() - 3) } else { String::new() };
+            ModelWarning {
+                code: "manual_source_could_help".to_string(),
+                location: Some(location.to_string()),
+                sku: Some(sku.to_string()),
+                week: None,
+                message: format!(
+                    "{}{more} に欠品がありますが、usage: manual の供給元（{}）は計画に使っていません。使ってよければ usage を auto にしてください。",
+                    items[..items.len().min(3)].join("、"),
+                    sources[&(location, sku)].join("、")
+                ),
+            }
         })
         .collect()
 }

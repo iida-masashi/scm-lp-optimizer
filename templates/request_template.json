@@ -62,6 +62,7 @@
       "sku": "SKU_CODE",
       "week_start": "2026-01-05",
       "unit_price": 100.0,
+      "is_fixed": false,
       "sales_qty": 0.0,
       "dependent_demand_qty": 0.0,
       "production_qty": 0,
