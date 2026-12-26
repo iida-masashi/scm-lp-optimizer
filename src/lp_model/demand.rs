@@ -11,6 +11,7 @@ use crate::schema::{DemandClassRow, DemandPriority, ModelWarning, OptimizeReques
 use super::cost::shortage_cost_at;
 use super::lp::FormulatedLp;
 use super::objective::ObjectiveCoeffs;
+use super::options::is_backorder;
 use super::soft::{SoftCol, SoftKind};
 use super::{var_idx, LpModel, SLOT_U};
 
@@ -107,8 +108,8 @@ pub fn validate(req: &OptimizeRequestPayload) -> Result<(), OptimizerError> {
         if i.backlog_penalty_per_week.is_some_and(bad) || i.max_delay_weeks.is_some_and(|w| w < 0) {
             return err(format!("item_locations の backlog_penalty_per_week と max_delay_weeks には 0 以上の値を指定してください（{at}）。"));
         }
-        if (i.backlog_penalty_per_week.is_some() || i.max_delay_weeks.is_some()) && !backorder.contains(i.sku.as_str()) {
-            return err(format!("backlog_penalty_per_week と max_delay_weeks は、backorder_skus に入れた品目で使えます（{at}）。"));
+        if (i.backlog_penalty_per_week.is_some() || i.max_delay_weeks.is_some()) && !is_backorder(i, backorder.contains(i.sku.as_str())) {
+            return err(format!("backlog_penalty_per_week と max_delay_weeks は、backorder_skus に入れた品目か、demand_policy が backorder の行で使えます（{at}）。"));
         }
     }
     let used = !req.demand_classes.is_empty()
@@ -253,5 +254,8 @@ pub(super) fn add_demand_columns(model: &LpModel, cfg: &SolverConfig, k: &Object
             lp.add_eq_row(terms, 0.0);
         }
     }
-    lp.priority_levels = levels.into_values().map(|l| l.into_iter().collect()).collect();
+    // The prebuild limit also holds for the demand served first.
+    let prebuild: Vec<(usize, f64)> =
+        lp.soft.cols.iter().filter(|s| s.kind == SoftKind::Prebuild).map(|s| (s.col, s.cost)).collect();
+    lp.priority_levels = levels.into_values().map(|l| l.into_iter().chain(prebuild.iter().copied()).collect()).collect();
 }

@@ -1,7 +1,10 @@
 //! Solution-level warnings and side tables that are not part of the written-back plan.
 
+use std::collections::{BTreeMap, HashSet};
+
 use crate::lp_model::{var_idx, FormulatedLp, LpModel, SLOT_E, SLOT_P, SLOT_R};
-use crate::schema::{AltLineUsageRow, ModelWarning};
+use crate::lp_model::options::is_manual;
+use crate::schema::{AltLineUsageRow, ModelWarning, OptimizeRequestPayload, SkuPsiDetailRow};
 
 fn warning(code: &str, message: &str) -> ModelWarning {
     ModelWarning {
@@ -29,6 +32,59 @@ pub fn persistence_warnings(model: &LpModel, alt_line_usage: &[AltLineUsageRow])
         ));
     }
     out
+}
+
+/// Items that run short although a source of theirs is listed with `usage: manual`. The plan is not solved
+/// again, so the source may still not help.
+pub fn manual_source_warnings(model: &LpModel, req: &OptimizeRequestPayload, psi: &[SkuPsiDetailRow]) -> Vec<ModelWarning> {
+    let mut sources: BTreeMap<(&str, &str), Vec<String>> = BTreeMap::new();
+    for r in req.transport_routes.iter().filter(|r| is_manual(r.usage)) {
+        sources.entry((&r.to_location, &r.sku)).or_default().push(format!("{} からの輸送", r.from_location));
+    }
+    for e in req.line_eligibility.iter().filter(|e| is_manual(e.usage)) {
+        let made_on = model.lookups.sku_to_line.get(&(e.location.clone(), e.sku.clone()));
+        if made_on != Some(&e.line_id) {
+            sources.entry((&e.location, &e.sku)).or_default().push(format!("ライン {}", e.line_id));
+        }
+    }
+    let short: HashSet<(&str, &str)> = psi
+        .iter()
+        .filter(|r| r.shortage_qty > 1e-4 || r.lost_qty > 1e-4)
+        .map(|r| (r.location.as_str(), r.sku.as_str()))
+        .collect();
+    sources
+        .into_iter()
+        .filter(|(key, _)| short.contains(key))
+        .map(|((location, sku), names)| ModelWarning {
+            code: "manual_source_could_help".to_string(),
+            location: Some(location.to_string()),
+            sku: Some(sku.to_string()),
+            week: None,
+            message: format!(
+                "欠品がありますが、usage: manual の供給元（{}）は計画に使っていません。使ってよければ usage を auto にしてください。",
+                names.join("、")
+            ),
+        })
+        .collect()
+}
+
+/// Items with more stock than `prebuild_max_weeks` allows, because a fixed quantity left no choice.
+pub fn prebuild_warnings(model: &LpModel, psi: &[SkuPsiDetailRow]) -> Vec<ModelWarning> {
+    let over = |(&p, limit): (&usize, &crate::lp_model::soft::Prebuild)| {
+        let rows = &psi[p * model.t_len..(p + 1) * model.t_len];
+        let (t, r) = rows.iter().enumerate().find(|(t, r)| limit.excess(*t, r.ending_inv) > 0.0)?;
+        Some(ModelWarning {
+            code: "prebuild_limit_exceeded".to_string(),
+            location: Some(r.location.clone()),
+            sku: Some(r.sku.clone()),
+            week: Some(r.week_start.clone()),
+            message: format!(
+                "在庫 {:.0} が、前倒しの上限 {:.0}（prebuild_max_weeks = {}）を超えています。確定数量やロットの丸めを確認してください。",
+                r.ending_inv, limit.max[t], limit.weeks
+            ),
+        })
+    };
+    model.soft.prebuild.iter().filter_map(over).collect()
 }
 
 /// `_check_firm_shortfall`: protected cells that the relaxed solution could not honour.

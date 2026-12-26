@@ -7,6 +7,7 @@ use chrono::{Duration, NaiveDate};
 use crate::lookups::storage_uom_coeff;
 use crate::schema::{ChangeType, ClosureType, LimitType, ModelWarning, OptimizeRequestPayload, OptimizerError};
 
+use super::super::options::route_lots_on;
 use super::super::LpModel;
 use super::{CellLimits, Limits, SharedLimit};
 
@@ -205,14 +206,15 @@ impl LimitBuilder<'_> {
     pub fn add_max_lots(&mut self, req: &OptimizeRequestPayload) {
         for r in &req.item_locations {
             let pair = self.model.pair_idx_map.get(&(r.location.clone(), r.sku.clone()));
-            if let (Some(max), Some(&p)) = (r.max_production_qty, pair) {
+            if let (Some(max), Some(&p)) = (r.max_production_qty, pair.filter(|&&p| self.model.options[p].lots)) {
                 for t in 0..self.model.t_len {
                     tighten(&mut self.out.production, (p, t), max as f64);
                 }
             }
         }
         for (e, route) in self.model.edge_routes.iter().enumerate() {
-            if let Some(max) = req.transport_routes[route.route].max_shipping_qty {
+            let row = &req.transport_routes[route.route];
+            if let Some(max) = row.max_shipping_qty.filter(|_| route_lots_on(row, &req.config)) {
                 for td in (0..self.model.t_len).filter(|&td| self.model.ship_week(e, td).is_some()) {
                     tighten(&mut self.out.edge, (e, td), max as f64);
                 }

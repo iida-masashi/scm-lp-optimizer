@@ -8,7 +8,7 @@ use crate::lp_model::capacity::alt_line_extra_cost;
 use crate::lp_model::objective::{unit_costs, ObjectiveCoeffs};
 use crate::lp_model::{freeze, shelf_life};
 use crate::lp_model::sourcing::{group_penalty, Source};
-use crate::lp_model::soft::{plan_change_penalty, excess_inventory_penalty, ratio_surcharge, SoftKind};
+use crate::lp_model::soft::{plan_change_penalty, prebuild_penalty, excess_inventory_penalty, ratio_surcharge, SoftKind};
 use crate::lp_model::{var_idx, FormulatedLp, LpModel, SLOT_E, SLOT_I, SLOT_P, SLOT_R, SLOT_SS, SLOT_U};
 use crate::postprocess::PostprocessOutput;
 use crate::schema::{CostBreakdown, CostSummary, CapacityDeviationRow, DeviationType, HoldingCostBasis, SafetyStockBasis, SkuPsiDetailRow, SolverConfig};
@@ -30,8 +30,8 @@ struct Cell {
 }
 
 /// Inventory of one week charged with the holding cost.
-fn held(cfg: &SolverConfig, opening: f64, ending: f64) -> f64 {
-    match cfg.holding_cost_basis {
+fn held(basis: HoldingCostBasis, opening: f64, ending: f64) -> f64 {
+    match basis {
         HoldingCostBasis::Ending => ending,
         HoldingCostBasis::Average => 0.5 * (opening + ending),
     }
@@ -97,7 +97,7 @@ fn solution_costs(model: &LpModel, cfg: &SolverConfig, k: &ObjectiveCoeffs, lp: 
             let cell = Cell {
                 production: at(p, t, SLOT_P),
                 order: at(p, t, SLOT_E),
-                held: held(cfg, opening, at(p, t, SLOT_I)),
+                held: held(model.options[p].holding_cost_basis, opening, at(p, t, SLOT_I)),
                 shortage: at(p, t, SLOT_U),
                 ss_deficit: at(p, t, SLOT_SS),
             };
@@ -182,7 +182,7 @@ impl PlanCosts<'_> {
         let cell = Cell {
             production: made,
             order: ordered,
-            held: held(self.cfg, row.opening_inv, row.ending_inv),
+            held: held(self.model.options[p].holding_cost_basis, row.opening_inv, row.ending_inv),
             shortage: row.shortage_qty,
             ss_deficit: row.safety_stock_deficit,
         };
@@ -190,7 +190,10 @@ impl PlanCosts<'_> {
         if let Some(m) = self.model.soft.max_inventory.get(&p) {
             b.excess_inventory_penalty += excess_inventory_penalty(self.cfg, self.k, p, m) * row.excess_inventory_qty;
         }
-        if self.cfg.safety_stock_basis == SafetyStockBasis::Ratio {
+        if let Some(l) = self.model.soft.prebuild.get(&p) {
+            b.excess_inventory_penalty += prebuild_penalty(self.k) * l.excess(t, row.ending_inv);
+        }
+        if self.model.options[p].safety_stock_basis == SafetyStockBasis::Ratio {
             b.safety_stock_penalty +=
                 self.k.ss_penalty[p] * ratio_surcharge(row.safety_stock_deficit, row.safety_stock_target);
         }

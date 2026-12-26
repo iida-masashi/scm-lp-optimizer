@@ -96,6 +96,7 @@ fn test_two_echelon_bom_and_transport_lp() {
             shipping_lot_size: Some(10),
             max_shipping_qty: None,
             quota_pct: None,
+            ..Default::default()
         }],
         item_locations: vec![
             ItemLocationRow {
@@ -348,6 +349,7 @@ fn test_analytics_root_causes_and_natural_language_qa() {
             shipping_lot_size: Some(10),
             max_shipping_qty: None,
             quota_pct: None,
+            ..Default::default()
         }],
         item_locations: vec![
             ItemLocationRow {

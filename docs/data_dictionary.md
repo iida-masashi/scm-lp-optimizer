@@ -236,6 +236,8 @@
 | `shipping_lot_size` | `i64?` | 任意 | `1` | 輸送出荷ロット刻み単位。経路ごとに適用（`legacy_openscm_parity` では着地ごとに、最後に読んだ経路の値） |
 | `max_shipping_qty` | `i64?` | 任意 | 無制限 | 最大ロット。この経路で1週間に出荷できる数量の上限 |
 | `quota_pct` | `f64?` | 任意 | `null` | 同一着地・同一品目へ複数ルートがある場合の固定配分比率（全ルートに設定された場合のみ比率固定モードが有効化）。経路に輸送ロットがあると、週ごとの比率はロットの分だけずれる |
+| `lot_sizing` | `String?` | 任意 | `config.constraints.lot_sizes` | `"enforce"` はこの経路のロットと最小・最大数量を守り、`"ignore"` は1個単位で計画する（[3.23](#323-行ごとの処理の選択)） |
+| `usage` | `String?` | 任意 | `"auto"` | `"manual"` の経路は計画に使わない（[3.23](#323-行ごとの処理の選択)） |
 
 ---
 
@@ -273,11 +275,17 @@
 | `setup_cost` | `f64?` | 任意 | `0` | 1回の生産ごとの固定費（MILP のみ） |
 | `setup_time_hours` | `f64?` | 任意 | `0` | 1回の生産ごとの段取り時間（MILP のみ）。代替ラインも使う品目では、生産したラインごとにその能力から引く |
 | `min_remaining_shelf_life_weeks` | `i64?` | 任意 | `0` | 残り期限がこの週数以内のロットは失効扱い |
-| `backlog_penalty_per_week` | `f64?` | 任意 | `config` の値 | 受注残を1週繰り越すときの1個あたりのペナルティ。`backorder_skus` の品目だけ |
-| `max_delay_weeks` | `i64?` | 任意 | 無制限 | 需要を遅らせてよい週数。過ぎた分は納入をあきらめ、`lost_qty` に出す。`backorder_skus` の品目だけ |
+| `backlog_penalty_per_week` | `f64?` | 任意 | `config` の値 | 受注残を1週繰り越すときの1個あたりのペナルティ。受注残にする品目だけ（`backorder_skus` か `demand_policy: "backorder"`） |
+| `max_delay_weeks` | `i64?` | 任意 | 無制限 | 需要を遅らせてよい週数。過ぎた分は納入をあきらめ、`lost_qty` に出す。受注残にする品目だけ |
 | `goods_receipt_days` / `goods_issue_days` | `f64?` | 任意 | `0` | 入庫・出庫の処理日数。輸送は出荷元の出庫と着地の入庫を合計し、調達は入庫だけを、週に切り上げてリードタイムに加える。生産には加えない |
 | `shelf_life_weeks` | `i64?` | 任意 | 無期限 | 入荷・生産した週を含めて使える週数。`min_remaining_shelf_life_weeks` より大きい値を指定し、その週数を差し引いて使う（下記） |
-| `expired_stock_penalty` | `f64?` | 任意 | 供給単位コスト | 期限切れのペナルティ。`config.expired_stock` が `"dispose"` なら廃棄1個ごと、`"continue"` なら超過1個・1週ごと。供給単位コストが 0 なら既定は `1.0`。`shelf_life_weeks` が必要 |
+| `expired_stock_penalty` | `f64?` | 任意 | 供給単位コスト | 期限切れのペナルティ。`expired_stock` が `"dispose"` なら廃棄1個ごと、`"continue"` なら超過1個・1週ごと。供給単位コストが 0 なら既定は `1.0`。`shelf_life_weeks` が必要 |
+| `sourcing_mode` | `String?` | 任意 | `config.dynamic_sourcing` | 複数の経路があるとき、`"fixed"` はリードタイムが最短の経路だけを使い、`"dynamic"` は費用で経路を選ぶ。納品先の行に指定する（以下6項目は [3.23](#323-行ごとの処理の選択)） |
+| `expired_stock` | `String?` | 任意 | `config.expired_stock` | `"dispose"` / `"continue"`。`shelf_life_weeks` が必要 |
+| `lot_sizing` | `String?` | 任意 | `config.constraints.lot_sizes` | `"enforce"` は生産と調達のロットと最小・最大数量を守り、`"ignore"` は1個単位で計画する |
+| `safety_stock_basis` | `String?` | 任意 | `config.safety_stock_basis` | `"quantity"` / `"ratio"` |
+| `demand_policy` | `String?` | 任意 | `backorder_skus` による | 満たせない需要を、`"lost"` は失注とし、`"backorder"` は翌週以降に納める |
+| `prebuild_max_weeks` | `i64?` | 任意 | 無制限 | 前倒しの上限。在庫を「先の何週分の需要＋安全在庫」までに抑える。`0` は前倒ししない |
 
 `shelf_life_weeks` の計算は次のとおりです。
 
@@ -301,6 +309,7 @@
 | `allocation_priority` | `i64?` | 任意 | `null` | 小さいほど優先。欠品コストを段階ごとに最大 +5%（コスト最小化のみ） |
 | `storage_capacity_uom` | `String?` | 任意 | 基本単位 | 保管能力の単位（`uom_factors` と組み合わせる） |
 | `inbound_handling_cost` / `outbound_handling_cost` | `f64?` | 任意 | `0` | 入庫・出庫1個あたりの荷役の費用。対象は 3.16 と同じ |
+| `holding_cost_basis` | `String?` | 任意 | `config.holding_cost_basis` | `"ending"` / `"average"`（[3.23](#323-行ごとの処理の選択)） |
 
 ---
 
@@ -558,6 +567,41 @@
 
 ---
 
+### 3.23 行ごとの処理の選択
+
+`config` で全体に1つ選ぶ処理などを、マスタの行ごとに選べます。
+
+| 項目 | テーブル | 選択肢 | 空欄のとき |
+| :--- | :--- | :--- | :--- |
+| `sourcing_mode` | `item_locations`（納品先） | `fixed` / `dynamic` | `config.dynamic_sourcing` |
+| `expired_stock` | `item_locations` | `dispose` / `continue` | `config.expired_stock` |
+| `lot_sizing` | `item_locations`、`transport_routes` | `enforce` / `ignore` | `config.constraints.lot_sizes` |
+| `safety_stock_basis` | `item_locations` | `quantity` / `ratio` | `config.safety_stock_basis` |
+| `holding_cost_basis` | `locations` | `ending` / `average` | `config.holding_cost_basis` |
+| `usage` | `transport_routes`、`line_eligibility` | `auto` / `manual` | `auto` |
+| `demand_policy` | `item_locations` | `lost` / `backorder` | `backorder_skus` の品目は `backorder`、ほかは `lost` |
+| `prebuild_max_weeks` | `item_locations` | 0 以上の週数 | 制限なし |
+
+- 行の値、`config`、既定の順に優先します。
+- 選択肢にない値は入力エラーです。期限のない品目の `expired_stock`、経路のない品目の `sourcing_mode`、`formulation_mode: "glop"` での `sourcing_mode: "dynamic"` もエラーにします。
+- `legacy_openscm_parity: true` では使えません。
+
+**`sourcing_mode`**: 配分比率（`quota_pct`、`sourcing_quotas`）のある納品先では、比率を優先します。
+
+**`lot_sizing`**: 輸送のロットは経路ごとに決まるので、`transport_routes` の行に指定します。`item_locations` の行の値は、生産と調達だけに使います。
+
+**`usage: "manual"`**: 緊急時だけ使うラインや経路を登録しておくための指定です。計画には使わず、欠品した品目に該当する行があれば警告 `manual_source_could_help` を返します。経路がすべて `manual` の納品先には、確定済みの補充数量と入荷予定だけが届きます。ほかに生産も調達の設定もなければ欠品にし、調達には置き換えません。
+
+**`prebuild_max_weeks`**: 週末の在庫の上限は、先の `n` 週の需要と安全在庫の合計です。
+
+- 生産能力などが足りないときも、上限を超えて早く作ることはせず、欠品にします。
+- 計画期間の先の需要には、安全在庫と同じく末尾の週の平均を使います。
+- 自分のロット1回分と、供給先や親品目が一度に引き取るロットの分は、上限に加えます。
+- 期首在庫と確定済みの入荷は前倒しとみなさず、残っている間はその量まで認めます。
+- `lp` と `highs` では、丸めで発注や生産をロットに切り上げるため、上限を超えることがあります。超えた分には欠品より高いペナルティを付け、警告 `prebuild_limit_exceeded` を返します。
+
+---
+
 ## 4. 出力ルート構造 (`OptimizeResponsePayload`)
 
 | フィールド名 | 型 | 説明 |
@@ -599,7 +643,7 @@
 | `penalty_total` | `shortage_penalty` + `backlog_penalty` + `safety_stock_penalty` + `min_usage_penalty` + `excess_inventory_penalty` + `quota_penalty` + `shelf_life_penalty` + `fixed_demand_penalty` + `plan_stability_penalty` |
 | `production` / `alternate_line` | 生産 / 代替ラインで作ったことによる追加費用 |
 | `overtime` / `storage_overflow` | 生産能力の拡張 / 保管能力の超過。`cost_weights` では、それぞれ `production` と `holding` の重みが掛かる |
-| `min_usage_penalty` / `excess_inventory_penalty` | 最低稼働の未達 / 最大在庫の超過。`cost_weights` の対象外 |
+| `min_usage_penalty` / `excess_inventory_penalty` | 最低稼働の未達 / 最大在庫と前倒しの上限の超過。`cost_weights` の対象外 |
 | `setup` | 段取り費。`final_plan` では、生産のある週ごとに1回（使ったラインの数によらない）。`lines.setup_carryover` のラインでは、段取りを始めるごとに1回。`solver_solution` では MILP だけが計上する |
 | `procurement` / `transport` / `holding` | 調達 / 輸送 / 在庫保管 |
 | `procurement_fixed` | 発注の固定費。`final_plan` では発注のある週ごとに1回。`solver_solution` では MILP だけが計上する。`cost_weights` では `procurement` の重みが掛かる |
@@ -640,7 +684,9 @@
 | `firm_exceeds_limit` | 確定数量が上限（`quantity_limits`、輸送能力、最大ロット、休業週、荷役能力、変動幅）を超えるため、確定数量を優先した |
 | `milp_only_setting` | 固定の材料消費、発注の固定費、下がる単価（`cost_tiers`）、段取りの引き継ぎ（`setup_carryover`）のどれかが設定されているが、LP のソルバーなので計画に使っていない |
 | `setup_item_not_on_line` | `lines.setup_item` の品目をそのラインで生産しないため、どの品目にも最初の段取りを計上した |
-| `cheaper_route_not_used` | リードタイムが最短の経路だけを使っているが、より安い経路がある。`dynamic_sourcing` を `true` にすると費用で選ぶ |
+| `cheaper_route_not_used` | リードタイムが最短の経路だけを使っているが、より安い経路がある。`dynamic_sourcing` を `true` に、またはその品目の `sourcing_mode` を `"dynamic"` にすると費用で選ぶ |
+| `manual_source_could_help` | 欠品した品目に、`usage: "manual"` の経路または代替ラインがある。使えば必ず減るとは限らない（計算し直して確かめてはいない） |
+| `prebuild_limit_exceeded` | 確定数量やロットの丸めのために、在庫が `prebuild_max_weeks` の上限を超えた |
 | `class_factor_ignored` | 利益最大化のため、需要区分の `shortage_penalty_factor` を使っていない |
 | `quota_not_applied` / `lead_time_not_applied` / `cost_tier_not_applied` | 対象の生産・経路・調達が計画にないため、行を無視した |
 | `safety_stock_capped` | 安全在庫の目標が最大在庫を超えるため、最大在庫まで下げた |
@@ -666,6 +712,7 @@
 | :--- | :--- | :---: | :--- |
 | `location` / `sku` / `line_id` | `String` | **必須** | 品目が使える代替ライン |
 | `efficiency_rate` | `f64?` | 任意 | 効率（既定 1.0）。高い順に優先 |
+| `usage` | `String?` | 任意 | `"auto"`（既定）/ `"manual"`。`"manual"` のラインは計画に使わない（[3.23](#323-行ごとの処理の選択)） |
 
 ### 単位換算 (`uom_factors`)
 

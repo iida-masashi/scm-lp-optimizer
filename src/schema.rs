@@ -334,6 +334,44 @@ pub enum ExpiredStock {
     Continue,
 }
 
+/// How the route into an item is chosen where several exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SourcingMode {
+    /// Only the route with the shortest lead time.
+    Fixed,
+    /// By cost.
+    Dynamic,
+}
+
+/// Whether lots, minimum and maximum quantities count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LotSizing {
+    Enforce,
+    /// Planned in single units.
+    Ignore,
+}
+
+/// Whether the plan may use a source by itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceUsage {
+    #[default]
+    Auto,
+    /// Listed for emergencies: the plan leaves it out.
+    Manual,
+}
+
+/// What happens to demand that is not met in its week.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DemandPolicy {
+    Lost,
+    /// It is delivered in a later week.
+    Backorder,
+}
+
 /// What the run decides.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -522,7 +560,7 @@ pub struct BomRow {
 }
 
 /// Transport route row (`master_transport_routes` after wildcard expansion).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TransportRouteRow {
     pub from_location: String,
     pub to_location: String,
@@ -540,6 +578,12 @@ pub struct TransportRouteRow {
     pub max_shipping_qty: Option<i64>,
     #[serde(default)]
     pub quota_pct: Option<f64>,
+    /// Default: `config.constraints.lot_sizes`.
+    #[serde(default)]
+    pub lot_sizing: Option<LotSizing>,
+    /// Default: `auto`. Firm arrivals stay in the plan although every route is `manual`.
+    #[serde(default)]
+    pub usage: Option<SourceUsage>,
 }
 
 /// Item-location master and planning parameter overrides (`master_item_locations` + `planning_parameters`).
@@ -639,6 +683,24 @@ pub struct ItemLocationRow {
     /// Days to get goods ready for shipping; added to the lead time of routes from here.
     #[serde(default)]
     pub goods_issue_days: Option<f64>,
+    /// Default: `config.dynamic_sourcing`. Quotas come first.
+    #[serde(default)]
+    pub sourcing_mode: Option<SourcingMode>,
+    /// Default: `config.expired_stock`.
+    #[serde(default)]
+    pub expired_stock: Option<ExpiredStock>,
+    /// Lots of production and purchases; routes have their own flag. Default: `config.constraints.lot_sizes`.
+    #[serde(default)]
+    pub lot_sizing: Option<LotSizing>,
+    /// Default: `config.safety_stock_basis`.
+    #[serde(default)]
+    pub safety_stock_basis: Option<SafetyStockBasis>,
+    /// Default: `backorder` for items in `backorder_skus`, else `lost`.
+    #[serde(default)]
+    pub demand_policy: Option<DemandPolicy>,
+    /// Weeks of later demand that may be in stock on top of the safety stock (no limit if absent).
+    #[serde(default)]
+    pub prebuild_max_weeks: Option<i64>,
 }
 
 /// Location master (`master_locations`).
@@ -669,16 +731,22 @@ pub struct LocationRow {
     /// Cost per unit shipped to another location or delivered to demand.
     #[serde(default)]
     pub outbound_handling_cost: Option<f64>,
+    /// Default: `config.holding_cost_basis`.
+    #[serde(default)]
+    pub holding_cost_basis: Option<HoldingCostBasis>,
 }
 
 /// Alternate production line eligibility (`master_line_eligibility`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LineEligibilityRow {
     pub location: String,
     pub sku: String,
     pub line_id: String,
     #[serde(default)]
     pub efficiency_rate: Option<f64>,
+    /// Default: `auto`.
+    #[serde(default)]
+    pub usage: Option<SourceUsage>,
 }
 
 /// SKU unit-of-measure conversion: `1 storage_uom = factor base units`.

@@ -11,6 +11,7 @@ mod fixed_costs_test;
 mod golden_test;
 mod limits_test;
 mod logistics_test;
+mod master_flags_test;
 mod milp_solver_test;
 mod openscm_sync_clip_bom_test;
 mod openscm_sync_features_test;

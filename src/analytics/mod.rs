@@ -368,7 +368,7 @@ fn pair_rows(
         let (mut ending_inv, mut shortage_qty) = plan.stock_and_shortage(p, t, net_balance + uncovered, open_demand.is_some());
 
         let mut over_age = shelf_life.map_or(0.0, |s| round2(s.too_old(t, ending_inv, &receipts)));
-        if req.config.expired_stock == ExpiredStock::Dispose {
+        if model.options[p].expired_stock == ExpiredStock::Dispose {
             expired += over_age;
             ending_inv = round2(ending_inv - over_age);
             over_age = 0.0;

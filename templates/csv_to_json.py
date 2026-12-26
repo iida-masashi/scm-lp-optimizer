@@ -122,6 +122,8 @@ def build_payload(csv_dir: Path) -> dict[str, Any]:
                 "shipping_lot_size": parse_opt_int(r.get("shipping_lot_size")),
                 "max_shipping_qty": parse_opt_int(r.get("max_shipping_qty")),
                 "quota_pct": parse_opt_float(r.get("quota_pct")),
+                "lot_sizing": parse_opt_str(r.get("lot_sizing")),
+                "usage": parse_opt_str(r.get("usage")),
             }
         )
 
@@ -167,6 +169,12 @@ def build_payload(csv_dir: Path) -> dict[str, Any]:
                 "goods_issue_days": parse_opt_float(r.get("goods_issue_days")),
                 "shelf_life_weeks": parse_opt_int(r.get("shelf_life_weeks")),
                 "expired_stock_penalty": parse_opt_float(r.get("expired_stock_penalty")),
+                "sourcing_mode": parse_opt_str(r.get("sourcing_mode")),
+                "expired_stock": parse_opt_str(r.get("expired_stock")),
+                "lot_sizing": parse_opt_str(r.get("lot_sizing")),
+                "safety_stock_basis": parse_opt_str(r.get("safety_stock_basis")),
+                "demand_policy": parse_opt_str(r.get("demand_policy")),
+                "prebuild_max_weeks": parse_opt_int(r.get("prebuild_max_weeks")),
             }
         )
 
@@ -184,6 +192,7 @@ def build_payload(csv_dir: Path) -> dict[str, Any]:
                 "storage_capacity_uom": (r.get("storage_capacity_uom") or "").strip() or None,
                 "inbound_handling_cost": parse_opt_float(r.get("inbound_handling_cost")),
                 "outbound_handling_cost": parse_opt_float(r.get("outbound_handling_cost")),
+                "holding_cost_basis": parse_opt_str(r.get("holding_cost_basis")),
             }
         )
 
@@ -225,6 +234,7 @@ def build_payload(csv_dir: Path) -> dict[str, Any]:
             "sku": r["sku"].strip(),
             "line_id": r["line_id"].strip(),
             "efficiency_rate": parse_opt_float(r.get("efficiency_rate")),
+            "usage": parse_opt_str(r.get("usage")),
         }
         for r in read_csv_rows(csv_dir / "line_eligibility.csv")
     ]

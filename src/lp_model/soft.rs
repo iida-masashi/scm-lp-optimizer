@@ -7,9 +7,11 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::cost_items::{item, CostItem};
+use crate::graph::compute_safety_stock_target;
 use crate::schema::{CostWeights, ModelWarning, OptimizeRequestPayload, OptimizerError, SafetyStockBasis, SolverConfig};
 
 use super::capacity::CapacityRows;
+use super::limits::firm_receipts;
 use super::lp::FormulatedLp;
 use super::objective::ObjectiveCoeffs;
 use super::{var_idx, LpModel, SLOT_E, SLOT_I, SLOT_P, SLOT_R, SLOT_SS};
@@ -42,6 +44,21 @@ pub struct MaxInventory {
     pub penalty: Option<f64>,
 }
 
+/// Stock that `item_locations.prebuild_max_weeks` allows.
+#[derive(Debug, Clone)]
+pub struct Prebuild {
+    pub weeks: i64,
+    /// Most stock at the end of each week.
+    pub max: Vec<f64>,
+}
+
+impl Prebuild {
+    /// Stock above the limit in week `t`; quantities are whole units, so less than one is rounding.
+    pub fn excess(&self, t: usize, stock: f64) -> f64 {
+        Some(stock - self.max[t]).filter(|&over| over >= 1.0).unwrap_or(0.0)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SoftLimits {
     /// Per `(location, line)`, in the unit of the line's capacity row (hours or quantity).
@@ -51,6 +68,7 @@ pub struct SoftLimits {
     /// Per location, in its storage unit.
     pub storage: HashMap<String, Extension>,
     pub max_inventory: HashMap<usize, MaxInventory>,
+    pub prebuild: BTreeMap<usize, Prebuild>,
     /// Safety-stock penalty per pair, instead of the derived one.
     pub ss_penalty: HashMap<usize, f64>,
 }
@@ -62,6 +80,8 @@ pub enum SoftKind {
     StorageOverflow,
     MinUsage,
     ExcessInventory,
+    /// Stock above what `prebuild_max_weeks` allows.
+    Prebuild,
     /// Surcharge on large safety-stock shortfalls (ratio basis).
     SafetyStock,
     /// Surcharge of a demand class on the shortage and on the backlog.
@@ -92,7 +112,7 @@ impl SoftKind {
             SoftKind::Overtime => &item::overtime,
             SoftKind::StorageOverflow => &item::storage_overflow,
             SoftKind::MinUsage => &item::min_usage_penalty,
-            SoftKind::ExcessInventory => &item::excess_inventory_penalty,
+            SoftKind::ExcessInventory | SoftKind::Prebuild => &item::excess_inventory_penalty,
             SoftKind::SafetyStock => &item::safety_stock_penalty,
             SoftKind::ClassShortage | SoftKind::LostDemand => &item::shortage_penalty,
             SoftKind::ClassBacklog => &item::backlog_penalty,
@@ -209,8 +229,9 @@ pub fn validate(req: &OptimizeRequestPayload) -> Result<(), OptimizerError> {
 }
 
 /// Read the request's settings into `model.soft` and adjust the safety-stock targets: the larger of
-/// the weeks of supply and the quantity, but never more than the maximum inventory.
-pub fn apply(model: &mut LpModel, req: &OptimizeRequestPayload) {
+/// the weeks of supply and the quantity, but never more than the maximum inventory. `need`: demand per pair
+/// and week, with that of the pairs further down.
+pub fn apply(model: &mut LpModel, req: &OptimizeRequestPayload, need: &[Vec<f64>]) {
     let mut s = SoftLimits::default();
     for l in &req.lines {
         let key = (l.location.clone(), l.line_id.clone());
@@ -247,8 +268,41 @@ pub fn apply(model: &mut LpModel, req: &OptimizeRequestPayload) {
                 });
             }
         }
+        if let Some(weeks) = i.prebuild_max_weeks {
+            let max = prebuild_limits(model, p, weeks, &need[p], req.config.terminal_lookback_weeks);
+            s.prebuild.insert(p, Prebuild { weeks, max });
+        }
     }
     model.soft = s;
+}
+
+/// Most stock of `p` per week: the demand of the next `weeks` weeks and the safety stock, plus a whole lot, so
+/// that lots can still be made and drawn. What the opening stock and fixed receipts leave over is not prebuilt:
+/// only the item's own sales are sure to take from it. Counting on production or shipments that use it would
+/// make the plan do them just to get below the limit.
+fn prebuild_limits(model: &LpModel, p: usize, weeks: i64, need: &[f64], lookback: Option<usize>) -> Vec<f64> {
+    let over = |(moq, lot): (i64, i64)| (moq.max(lot) - 1).max(0) as f64;
+    let ahead = compute_safety_stock_target(need, weeks as f64, lookback);
+    let replaced = model.substitution.edges.iter().any(|e| e.demand == p);
+    let mut left = model.lookups.init_inv_map.get(&model.key(p)).copied().unwrap_or(0.0);
+    (0..model.t_len)
+        .map(|t| {
+            let node = &model.all_pairs[p];
+            let mut own: f64 = 0.0;
+            if node.can_produce {
+                own = own.max(over(model.run_lots(p, t)));
+            }
+            if node.can_procure {
+                own = own.max(over(model.procurement_lots(p, t)));
+            }
+            own = model.edge_index.into[p].iter().map(|&e| over(model.route_lots(e, t))).fold(own, f64::max);
+            let shipped: f64 = model.edge_index.from[p].iter().map(|&e| over(model.route_lots(e, t))).sum();
+            let parents = model.bom_consumers.get(&p).into_iter().flatten();
+            let consumed: f64 = parents.map(|&(parent, qty, _)| qty * over(model.run_lots(parent, t))).sum();
+            left = (left + firm_receipts(model, p, t) - if replaced { 0.0 } else { model.demand[p][t] }).max(0.0);
+            (ahead[t] + model.target_inv[p][t] + own + shipped + consumed).max(left)
+        })
+        .collect()
 }
 
 /// Penalty per unit and week above the maximum inventory of `p`. The default is the general
@@ -261,6 +315,12 @@ pub fn excess_inventory_penalty(cfg: &SolverConfig, k: &ObjectiveCoeffs, p: usiz
 /// goes below it where supply leaves no choice.
 pub fn plan_change_penalty(k: &ObjectiveCoeffs) -> f64 {
     10.0 * k.pairs.iter().map(|c| c.shortage).fold(1.0, f64::max)
+}
+
+/// Penalty per unit and week above [`Prebuild::max`]: above every shortage, so that the limit is only
+/// passed where the plan has no choice.
+pub fn prebuild_penalty(k: &ObjectiveCoeffs) -> f64 {
+    plan_change_penalty(k)
 }
 
 /// Surcharge of the ratio basis on a safety-stock shortfall, in units of the basic penalty.
@@ -307,9 +367,8 @@ pub(super) fn add_soft_limits(
     add_overtime(model, &cfg.cost_weights, rows, lp);
     add_storage_overflow(model, &cfg.cost_weights, rows, lp);
     add_max_inventory(model, cfg, k, lp);
-    if cfg.safety_stock_basis == SafetyStockBasis::Ratio {
-        add_ratio_surcharges(model, &cfg.cost_weights, k, lp);
-    }
+    add_prebuild_limits(model, &cfg.cost_weights, k, lp);
+    add_ratio_surcharges(model, &cfg.cost_weights, k, lp);
     add_plan_change_minimums(model, &cfg.cost_weights, k, lp);
 }
 
@@ -384,9 +443,18 @@ fn add_max_inventory(model: &LpModel, cfg: &SolverConfig, k: &ObjectiveCoeffs, l
     }
 }
 
+fn add_prebuild_limits(model: &LpModel, w: &CostWeights, k: &ObjectiveCoeffs, lp: &mut FormulatedLp) {
+    for (&p, limit) in &model.soft.prebuild {
+        for (t, &max) in limit.max.iter().enumerate() {
+            let col = lp.add_soft_col(SoftKind::Prebuild, f64::INFINITY, prebuild_penalty(k), w);
+            lp.add_ub_row(vec![(var_idx(p, t, SLOT_I, model.t_len), 1.0), (col, -1.0)], max);
+        }
+    }
+}
+
 /// Safety stock priced by its ratio: a surcharge that rises in steps with the share that is missing.
 fn add_ratio_surcharges(model: &LpModel, w: &CostWeights, k: &ObjectiveCoeffs, lp: &mut FormulatedLp) {
-    for p in 0..model.n {
+    for p in (0..model.n).filter(|&p| model.options[p].safety_stock_basis == SafetyStockBasis::Ratio) {
         for t in 0..model.t_len {
             let target = model.target_inv[p][t];
             if target <= 0.0 {

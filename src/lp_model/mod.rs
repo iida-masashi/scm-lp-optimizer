@@ -11,6 +11,7 @@ pub mod limits;
 pub mod logistics;
 pub mod lp;
 pub mod objective;
+pub mod options;
 pub mod periods;
 pub mod routes;
 pub mod shelf_life;
@@ -117,6 +118,10 @@ pub struct LpModel {
     /// in the reported utilization.
     pub production_capacity_on: bool,
     pub backorder_pairs: HashSet<usize>,
+    /// What the flags in the master rows and `config` choose, per pair.
+    pub options: Vec<options::ItemOptions>,
+    /// Destinations whose routes are all `usage: manual`: only firm quantities arrive.
+    pub closed_dsts: HashSet<usize>,
     /// Weekly limits other than production capacity.
     pub limits: Limits,
     /// Limits and targets that may be missed at a cost.

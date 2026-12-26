@@ -1,7 +1,8 @@
 use crate::schema::{
-    BomRow, CapacityOverrideRow, ConstraintSwitches, ItemLocationRow, LineEligibilityRow,
-    LocationRow, OptimizeRequestPayload, ProductionLineRow, TransportRouteRow,
+    BomRow, CapacityOverrideRow, ItemLocationRow, LineEligibilityRow,
+    LocationRow, OptimizeRequestPayload, ProductionLineRow, SolverConfig, TransportRouteRow,
 };
+use crate::lp_model::options::{is_manual, route_lots_on, ItemOptions};
 use std::collections::{HashMap, HashSet};
 
 pub type LocSku = (String, String);
@@ -41,7 +42,10 @@ pub struct MasterLookups {
     pub bom_keys: HashSet<LocSku>,
     pub bom_list: Vec<EnrichedBomRow>,
     pub transport_keys: HashSet<LocSku>,
+    /// The rows of `transport_routes`; see [`MasterLookups::in_plan`].
     pub transport_list: Vec<TransportRouteRow>,
+    /// Destinations whose routes are all `usage: manual`.
+    pub manual_dsts: HashSet<LocSku>,
     pub transport_cost: HashMap<LocSku, f64>,
     pub prod_lt_map: HashMap<LocSku, i64>,
     pub prod_block_lt_map: HashMap<LocSku, i64>,
@@ -82,6 +86,11 @@ pub struct MasterLookups {
 }
 
 impl MasterLookups {
+    /// The plan knows the route: it is not `usage: manual`, or the destination has no other for its firm quantities.
+    pub fn in_plan(&self, r: &TransportRouteRow) -> bool {
+        !is_manual(r.usage) || self.manual_dsts.contains(&(r.to_location.clone(), r.sku.clone()))
+    }
+
     /// `(to_location, sku)` -> its rows of `transport_list` with their positions.
     pub fn routes_by_destination(&self) -> HashMap<(&str, &str), Vec<(usize, &TransportRouteRow)>> {
         let mut out: HashMap<_, Vec<_>> = HashMap::new();
@@ -144,10 +153,20 @@ impl MasterLookups {
 
     /// `transport_routes`, with the cheapest cost and the lots per destination.
     fn add_transport_routes(&mut self, transport: &[TransportRouteRow]) {
+        let key = |r: &TransportRouteRow| (r.to_location.clone(), r.sku.clone());
+        self.manual_dsts = transport.iter().filter(|r| is_manual(r.usage)).map(key).collect();
+        if !self.manual_dsts.is_empty() {
+            for r in transport.iter().filter(|r| !is_manual(r.usage)) {
+                self.manual_dsts.remove(&key(r));
+            }
+        }
         for r in transport {
-            let key = (r.to_location.clone(), r.sku.clone());
+            let key = key(r);
             self.transport_keys.insert(key.clone());
             self.transport_list.push(r.clone());
+            if !self.in_plan(r) {
+                continue;
+            }
             let cost = r.transport_cost_per_unit.unwrap_or(0.0);
             if cost > 0.0 {
                 let entry = self.transport_cost.entry(key.clone()).or_insert(cost);
@@ -226,9 +245,9 @@ impl MasterLookups {
         }
     }
 
-    /// `line_eligibility`: alternate lines, the most efficient first. Runs after `add_lines`.
+    /// `line_eligibility`: alternate lines the plan may use, the most efficient first. Runs after `add_lines`.
     fn add_line_eligibility(&mut self, line_eligibility: &[LineEligibilityRow]) {
-        for e in line_eligibility {
+        for e in line_eligibility.iter().filter(|e| !is_manual(e.usage)) {
             let eff = match e.efficiency_rate {
                 Some(x) if x != 0.0 => x,
                 _ => 1.0,
@@ -338,22 +357,30 @@ pub fn apply_shortage_penalties(lookups: &mut MasterLookups) {
 }
 
 /// Empty the masters behind the constraints that are switched off. Production capacity stays (its
-/// utilization is still reported) and is skipped where it would bind; see [`ConstraintSwitches`].
-pub fn drop_disabled_constraints(lookups: &mut MasterLookups, on: &ConstraintSwitches) {
+/// utilization is still reported) and is skipped where it would bind; see [`crate::schema::ConstraintSwitches`].
+/// Lots are dropped per item and route.
+pub fn drop_disabled_constraints(
+    lookups: &mut MasterLookups,
+    cfg: &SolverConfig,
+    index: &HashMap<LocSku, usize>,
+    options: &[ItemOptions],
+) {
+    let on = &cfg.constraints;
     if !on.storage_capacity {
         lookups.storage_capacity_map.clear();
     }
     if !on.procurement_capacity {
         lookups.procurement_capacity_map.clear();
     }
+    let item_lots = |key: &LocSku| index.get(key).map_or(on.lot_sizes, |&p| options[p].lots);
+    lookups.production_lot_map.retain(|key, _| item_lots(key));
+    lookups.procurement_lot_map.retain(|key, _| item_lots(key));
     if !on.lot_sizes {
-        lookups.production_lot_map.clear();
-        lookups.procurement_lot_map.clear();
         lookups.shipping_lot_map.clear();
-        for r in &mut lookups.transport_list {
-            r.min_shipping_qty = None;
-            r.shipping_lot_size = None;
-        }
+    }
+    for r in lookups.transport_list.iter_mut().filter(|r| !route_lots_on(r, cfg)) {
+        r.min_shipping_qty = None;
+        r.shipping_lot_size = None;
     }
 }
 

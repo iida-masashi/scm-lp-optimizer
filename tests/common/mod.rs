@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 
 use scm_lp_optimizer::run_optimization;
-use scm_lp_optimizer::schema::{OptimizeRequestPayload, OptimizeResponsePayload, SkuPsiDetailRow};
+use scm_lp_optimizer::schema::{DemandPolicy, OptimizeRequestPayload, OptimizeResponsePayload, SkuPsiDetailRow};
 use serde_json::{json, Value};
 
 pub const W: [&str; 6] = ["2026-01-05", "2026-01-12", "2026-01-19", "2026-01-26", "2026-02-02", "2026-02-09"];
@@ -54,7 +54,9 @@ pub fn assert_balanced(resp: &OptimizeResponsePayload, req: &OptimizeRequestPayl
         let supply = r.opening_inv + (r.production_qty + r.transport_in_qty + r.procurement_in_qty) as f64
             + r.scheduled_receipt_qty - r.expired_qty + r.substituted_qty + r.external_supply_qty + r.uncovered_fixed_qty;
         let demand = r.sales_demand_qty + r.bom_demand_qty + r.transport_out_qty + r.substitute_out_qty;
-        let open = if req.backorder_skus.contains(&r.sku) { r.backlog_qty + r.lost_qty } else { r.shortage_qty };
+        let policy = req.item_locations.iter().find(|i| (&i.location, &i.sku) == (&r.location, &r.sku)).and_then(|i| i.demand_policy);
+        let backorder = policy.map_or(req.backorder_skus.contains(&r.sku), |p| p == DemandPolicy::Backorder);
+        let open = if backorder { r.backlog_qty + r.lost_qty } else { r.shortage_qty };
         let left = supply - demand - prev.map_or(0.0, |b| b.backlog_qty) + open;
         assert!((left - r.ending_inv).abs() < 0.05, "{left}: {r:?}");
         if let Some(b) = prev {

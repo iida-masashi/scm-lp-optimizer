@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use super::super::carryover::carried_items;
+use super::super::options::{item_lots_on, route_lots_on};
 use crate::schema::{ClosureType, ItemLocationRow, LimitType, OptimizeRequestPayload, OptimizerError};
 
 /// Reject entries that cannot be meant, before anything is planned.
@@ -65,35 +66,33 @@ pub fn validate(req: &OptimizeRequestPayload) -> Result<(), OptimizerError> {
         };
         return err(format!("calendar_closures の {} の行に {missing} が必要です。", r.week_start));
     }
-    if req.config.constraints.lot_sizes {
-        let too_small = |max: Option<i64>, moq: Option<i64>, lot: Option<i64>| {
-            max.is_some_and(|m| m < moq.unwrap_or(0).max(lot.unwrap_or(1)).max(1))
-        };
-        // Where a run goes on over several weeks, its lots are not those of a week.
-        let carried = carried_items(req);
-        let discrete = req.config.discrete_weeks;
-        let weeks = req.facts.iter().map(|f| f.week_start.as_str()).collect::<HashSet<_>>().len();
-        let later_lots =
-            discrete.setups.is_some_and(|s| s < weeks && discrete.production_lots.is_none_or(|lots| lots > s));
-        let week_too_small = |r: &&ItemLocationRow| {
-            let carried = carried.contains(&(r.location.as_str(), r.sku.as_str()));
-            let moq = r.min_production_qty.filter(|_| !carried);
-            too_small(r.max_production_qty, moq, r.production_lot_size.filter(|_| !carried || later_lots))
-        };
-        if let Some(r) = req.item_locations.iter().find(week_too_small) {
-            return err(format!(
-                "max_production_qty が最小生産量またはロットサイズより小さいため、生産できません（{}/{}）。",
-                r.location, r.sku
-            ));
-        }
-        if let Some(r) =
-            req.transport_routes.iter().find(|r| too_small(r.max_shipping_qty, r.min_shipping_qty, r.shipping_lot_size))
-        {
-            return err(format!(
-                "max_shipping_qty が最小出荷量またはロットサイズより小さいため、出荷できません（{} -> {} {}）。",
-                r.from_location, r.to_location, r.sku
-            ));
-        }
+    let too_small = |max: Option<i64>, moq: Option<i64>, lot: Option<i64>| {
+        max.is_some_and(|m| m < moq.unwrap_or(0).max(lot.unwrap_or(1)).max(1))
+    };
+    // Where a run goes on over several weeks, its lots are not those of a week.
+    let carried = carried_items(req);
+    let discrete = req.config.discrete_weeks;
+    let weeks = req.facts.iter().map(|f| f.week_start.as_str()).collect::<HashSet<_>>().len();
+    let later_lots =
+        discrete.setups.is_some_and(|s| s < weeks && discrete.production_lots.is_none_or(|lots| lots > s));
+    let week_too_small = |r: &&ItemLocationRow| {
+        let carried = carried.contains(&(r.location.as_str(), r.sku.as_str()));
+        let moq = r.min_production_qty.filter(|_| !carried);
+        too_small(r.max_production_qty, moq, r.production_lot_size.filter(|_| !carried || later_lots))
+    };
+    if let Some(r) = req.item_locations.iter().filter(|r| item_lots_on(r, &req.config)).find(week_too_small) {
+        return err(format!(
+            "max_production_qty が最小生産量またはロットサイズより小さいため、生産できません（{}/{}）。",
+            r.location, r.sku
+        ));
+    }
+    if let Some(r) =
+        req.transport_routes.iter().find(|r| route_lots_on(r, &req.config) && too_small(r.max_shipping_qty, r.min_shipping_qty, r.shipping_lot_size))
+    {
+        return err(format!(
+            "max_shipping_qty が最小出荷量またはロットサイズより小さいため、出荷できません（{} -> {} {}）。",
+            r.from_location, r.to_location, r.sku
+        ));
     }
     Ok(())
 }

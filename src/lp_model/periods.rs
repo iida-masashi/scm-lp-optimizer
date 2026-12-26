@@ -231,7 +231,7 @@ impl LpModel {
 
     /// No transport can be planned to arrive at `p` in week `t`.
     pub fn arrivals_blocked(&self, p: usize, t: usize, per_route: bool) -> bool {
-        if self.substitution.use_blocked(p, t) {
+        if self.substitution.use_blocked(p, t) || self.closed_dsts.contains(&p) {
             return true;
         }
         let routes = &self.edge_index.into[p];

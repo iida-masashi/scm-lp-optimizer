@@ -336,6 +336,8 @@ fn assemble_response(
         segments: &segments,
         deviations: &capacity_deviations,
     };
+    warnings.extend(report::manual_source_warnings(model, req, &sku_psi_details));
+    warnings.extend(report::prebuild_warnings(model, &sku_psi_details));
     let cost_summary = analytics::compute_cost_summary(model, &req.config, lp, x, &reported);
     let root_causes = compute_root_causes(&sku_psi_details, &line_utilizations, model, req);
 
