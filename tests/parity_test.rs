@@ -13,7 +13,9 @@ use scm_lp_optimizer::schema::OptimizeRequestPayload;
 fn check(name: &str) {
     let path = format!("{}/tests/parity/{}.json", env!("CARGO_MANIFEST_DIR"), name);
     let doc: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    let req: OptimizeRequestPayload = serde_json::from_value(doc["request"].clone()).unwrap();
+    let mut req: OptimizeRequestPayload = serde_json::from_value(doc["request"].clone()).unwrap();
+    // The fixtures are openSCM's own plans: reproduce its behaviour exactly.
+    req.config.legacy_openscm_parity = true;
     let resp = run_optimization(&req).unwrap();
     let got: HashMap<(String, String, String), (i64, i64)> = resp
         .facts

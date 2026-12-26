@@ -1,2 +1,2 @@
-location,line_id,max_capacity,available_hours_per_week
-PLANT-A,LINE-FG,180,90
+location,line_id,max_capacity,available_hours_per_week,overtime_cost,max_overtime,min_usage,min_usage_penalty
+PLANT-A,LINE-FG,180,90,,,,

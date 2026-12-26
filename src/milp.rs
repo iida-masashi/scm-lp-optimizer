@@ -7,18 +7,16 @@
 //! and solved with HiGHS (`highs` crate, branch & cut). Duals do not exist for a MILP,
 //! so bottlenecks are reported as binding rows with marginal value 1.0 (same as openSCM).
 
-#[cfg(feature = "highs")]
 use std::collections::HashMap;
-use std::collections::HashSet;
 
 use crate::graph::supplier_to_consumer_order;
 use crate::lp_model::{
-    var_idx, FormulatedLp, LpModel, SparseRow, SLOT_E, SLOT_P, SLOT_R,
+    var_idx, FormulatedLp, LineSetup, LpModel, SparseRow, SLOT_E, SLOT_P, SLOT_R,
 };
-#[cfg(feature = "highs")]
-use crate::schema::Bottleneck;
+use crate::lp_model::soft::units_per_capacity;
 use crate::schema::OptimizerError;
-use crate::solver_clarabel::ClarabelSolveResult;
+use crate::solver_clarabel::SolveResult;
+use crate::solver_highs::HighsRun;
 
 /// LP plus the indices of its integer / binary columns.
 #[derive(Debug, Clone)]
@@ -42,17 +40,44 @@ pub fn compute_milp_pair_ub(model: &LpModel) -> Vec<f64> {
             ub[p] += ex[p].iter().sum::<f64>();
         }
     }
+    for (&(p, _), min) in &model.limits.receipt_min {
+        ub[p] += min;
+    }
+    // A minimum line usage can call for production beyond demand.
+    for (p, pair) in model.all_pairs.iter().enumerate().filter(|(_, pair)| pair.can_produce) {
+        let line = |id: &String| model.soft.min_usage.get(&(pair.location.clone(), id.clone()));
+        let per_hour = (0..model.t_len).filter_map(|t| model.hours_per_unit(p, t)).map(|h| 1.0 / h).fold(1.0, f64::max);
+        let primary = model.lookups.sku_to_line.get(&model.key(p)).and_then(line).map_or(0.0, |m| m.min);
+        let alternate: f64 = model
+            .alt_line_edges
+            .iter()
+            .filter(|e| e.p == p)
+            .filter_map(|e| line(&e.alt_line).map(|m| m.min * e.efficiency))
+            .sum();
+        ub[p] += (primary + alternate) * per_hour * model.t_len as f64;
+    }
     let has_dyn = !model.dynamic_transport_edges.is_empty();
     // consumers first, so every consumer's bound is final before its suppliers are processed
-    let order = supplier_to_consumer_order(n, &model.bom_consumers, &model.transport_consumers);
+    // (openSCM bounds only the single-source winner of a dynamic destination)
+    let mut transport_consumers = model.transport_consumers.clone();
+    if !model.legacy {
+        for (&(src, dst, lt, _), r) in model.transport_edges.iter().zip(&model.edge_routes) {
+            if r.mult <= 0.0 {
+                transport_consumers.entry(src).or_default().push((dst, lt, 0.0));
+            }
+        }
+    }
+    let order = supplier_to_consumer_order(n, &model.bom_consumers, &transport_consumers);
     for src in order {
         let mut extra = 0.0;
         if let Some(edges) = model.bom_consumers.get(&src) {
             for &(parent, qty, _) in edges {
-                extra += qty * ub[parent];
+                let factor = (0..model.t_len).map(|t| model.yield_factor(parent, t)).fold(1.0, f64::max);
+                extra += qty * factor * ub[parent];
             }
+            extra += model.bom_fixed.get(&src).map_or(0.0, |f| f.iter().sum::<f64>()) * model.t_len as f64;
         }
-        if let Some(edges) = model.transport_consumers.get(&src) {
+        if let Some(edges) = transport_consumers.get(&src) {
             for &(dst, _, mult) in edges {
                 let m = if has_dyn { mult.max(1.0) } else { mult };
                 extra += m * ub[dst];
@@ -83,295 +108,332 @@ impl Builder<'_> {
     fn le(&mut self, terms: Vec<(usize, f64)>, rhs: f64) {
         self.lp.ub_rows.push(SparseRow { terms, rhs, bottleneck_desc: None });
     }
+
+    /// `x = lot * Z` with integer `Z`, bounded by the cell bound `hi` and the horizon bound.
+    fn add_lot(&mut self, vi: usize, hi: f64, horizon_ub: f64, lot: i64) {
+        let lot = lot as f64;
+        let cap = if hi.is_finite() { hi.min(horizon_ub.max(lot)) } else { horizon_ub.max(lot) };
+        let z_ub = ((cap / lot).ceil() + 1.0).min(1.0e9);
+        let z = self.add_var(0.0, z_ub, 0.0);
+        self.eq(vec![(vi, 1.0), (z, -lot)], 0.0);
+    }
+
+    /// Binary `Y` with `x <= M * Y` (`M = max(ub, min, lot, 1)`) and, if `min > 0`, `x >= min * Y`.
+    /// `cost` is charged once per active `Y` (setup cost).
+    fn add_min_batch(&mut self, vi: usize, ub: f64, min: i64, lot: i64, cost: f64) -> usize {
+        let big_m = ub.max(min as f64).max(lot as f64).max(1.0);
+        let y = self.add_var(0.0, 1.0, cost);
+        self.le(vec![(vi, 1.0), (y, -big_m)], 0.0);
+        if min > 0 {
+            self.le(vec![(vi, -1.0), (y, min as f64)], 0.0);
+        }
+        y
+    }
+
+    /// Lot and minimum-quantity structure for a shipping or purchase cell.
+    fn add_lot_and_min(&mut self, vi: usize, horizon_ub: f64, min: i64, lot: i64) {
+        let hi = self.lp.bounds[vi].1;
+        if lot > 1 {
+            self.add_lot(vi, hi, horizon_ub, lot);
+        }
+        if min > 0 {
+            let ub = if hi.is_finite() { hi } else { horizon_ub };
+            self.add_min_batch(vi, ub.min(horizon_ub), min, lot, 0.0);
+        }
+    }
+
+    /// The cell is free to choose: not firmed and with a non-degenerate bound range.
+    fn is_free(&self, vi: usize) -> bool {
+        let (lo, hi) = self.lp.bounds[vi];
+        hi > 0.0 && lo < hi
+    }
+}
+
+/// Per-unit production upper bound in week `t` from the primary line / location capacity, used
+/// to tighten big-M. Skipped for SKUs with alternate lines (their output is not capped by one line).
+fn production_capacity_ub(model: &LpModel, lp_line_mode: &HashMap<(String, String), (bool, f64, f64)>, p: usize, t: usize) -> Option<f64> {
+    let pair = &model.all_pairs[p];
+    let key = model.key(p);
+    let lk = &model.lookups;
+    match lk.sku_to_line.get(&key) {
+        Some(line) => {
+            let &(tb, hrs, max_cap) = lp_line_mode.get(&(pair.location.clone(), line.clone()))?;
+            if tb {
+                let per_unit = model.hours_per_unit(p, t)?;
+                let h = model
+                    .calendar
+                    .hours_t
+                    .get(&(pair.location.clone(), line.clone(), t))
+                    .copied()
+                    .unwrap_or(hrs);
+                Some(h / per_unit)
+            } else {
+                Some(
+                    model
+                        .calendar
+                        .line_cap_t
+                        .get(&(pair.location.clone(), line.clone(), t))
+                        .copied()
+                        .unwrap_or(max_cap),
+                )
+            }
+        }
+        None if !model.production_capacity_on => None,
+        None => lk.location_capacity.get(&pair.location).map(|&lc| {
+            model.calendar.loc_cap_t.get(&(pair.location.clone(), t)).copied().unwrap_or(lc)
+        }),
+    }
+}
+
+/// Units of `p` that overtime can add in week `t`: its line's, or all lines' of the location when
+/// `p` has no line.
+fn overtime_ub(model: &LpModel, lp: &FormulatedLp, p: usize, t: usize) -> f64 {
+    let loc = &model.all_pairs[p].location;
+    let line = model.lookups.sku_to_line.get(&model.key(p));
+    lp.soft
+        .overtime
+        .iter()
+        .filter(|((l, ln, w), _)| l == loc && *w == t && line.map_or(true, |x| x == ln))
+        .map(|((l, ln, _), &col)| {
+            let time_based = lp.line_mode.get(&(l.clone(), ln.clone())).is_some_and(|m| m.0);
+            let units = match line {
+                Some(_) if time_based => model.hours_per_unit(p, t).map_or(1.0, |h| 1.0 / h),
+                Some(_) => 1.0,
+                None => units_per_capacity(model, &(l.clone(), ln.clone()), time_based),
+            };
+            lp.bounds[col].1 * units
+        })
+        .sum()
+}
+
+/// Setup time (hours) of one run expressed in the line row's unit: hours on an hours-mode line,
+/// `capacity / hours * setup_time` units on a quantity-mode line.
+fn setup_time_coeff(line_mode: Option<(bool, f64, f64)>, s_time: f64) -> f64 {
+    let (tb, hrs, max_cap) = line_mode.unwrap_or((false, 0.0, 0.0));
+    if tb {
+        s_time
+    } else if hrs > 0.0 && max_cap > 0.0 {
+        (max_cap / hrs) * s_time
+    } else {
+        0.0
+    }
+}
+
+/// Dynamic-sourcing destination with `TR` columns: lots apply to each route instead of the total.
+fn ships_per_route(model: &LpModel, b: &Builder<'_>, dst: usize) -> bool {
+    !model.legacy && b.lp.tr_base.is_some() && model.dynamic_transport_edges.iter().any(|e| e.1 == dst)
 }
 
 /// Extend the continuous LP with lot (`Z`) and setup (`Y`) variables.
 pub fn formulate_milp(model: &LpModel, mut lp: FormulatedLp) -> MilpFormulation {
-    let t_len = model.t_len;
+    let setup_weight = lp.setup_weight;
     let pair_ub = compute_milp_pair_ub(model);
-    let has_alt: HashSet<usize> = model.alt_line_edges.iter().map(|e| e.p).collect();
-    let lk = &model.lookups;
     let line_row_idx = lp.line_row_idx.clone();
     let line_mode = lp.line_mode.clone();
     let mut b = Builder { lp: &mut lp, integer_cols: Vec::new() };
 
-    // Z upper bound (in lots) derived from the cell bound and the valid horizon bound.
-    let z_ub = |hi: f64, horizon: f64, lot: f64| -> f64 {
-        let cap = if hi.is_finite() { hi.min(horizon.max(lot)) } else { horizon.max(lot) };
-        ((cap / lot).ceil() + 1.0).min(1.0e9)
-    };
-
     for (p, pair) in model.all_pairs.iter().enumerate() {
-        let key = (pair.location.clone(), pair.sku.clone());
         let horizon_ub = pair_ub[p].max(1.0);
-
         if pair.can_produce {
-            let (p_min, p_lot) = lk.production_lot_map.get(&key).copied().unwrap_or((0, 1));
-            let s_cost = lk.setup_cost_map.get(&key).copied().unwrap_or(0.0);
-            let s_time = lk.setup_time_map.get(&key).copied().unwrap_or(0.0);
-            let prim_line = lk.sku_to_line.get(&key);
-            if p_min > 0 || p_lot > 1 || s_cost > 0.0 || s_time > 0.0 {
-                for t in 0..t_len {
-                    let p_vi = var_idx(p, t, SLOT_P, t_len);
-                    let (lo, hi) = b.lp.bounds[p_vi];
-                    if model.protected_p.contains(&(p, t)) || hi <= 0.0 || lo >= hi {
-                        continue;
-                    }
-                    if p_lot > 1 {
-                        let lot = p_lot as f64;
-                        let zp = b.add_var(0.0, z_ub(hi, horizon_ub, lot), 0.0);
-                        b.eq(vec![(p_vi, 1.0), (zp, -lot)], 0.0);
-                    }
-                    if p_min > 0 || s_cost > 0.0 || s_time > 0.0 {
-                        let mut ubs = vec![horizon_ub];
-                        if hi.is_finite() {
-                            ubs.push(hi);
-                        }
-                        if !has_alt.contains(&p) {
-                            if let Some(line) = prim_line {
-                                if let Some(&(tb, hrs, max_cap)) =
-                                    line_mode.get(&(pair.location.clone(), line.clone()))
-                                {
-                                    if tb {
-                                        if let Some(ri) = lk.sku_production_rate.get(&key) {
-                                            let h = model
-                                                .calendar
-                                                .hours_t
-                                                .get(&(pair.location.clone(), line.clone(), t))
-                                                .copied()
-                                                .unwrap_or(hrs);
-                                            ubs.push(h * ri.rate_per_hour * ri.yield_rate);
-                                        }
-                                    } else {
-                                        ubs.push(
-                                            model
-                                                .calendar
-                                                .line_cap_t
-                                                .get(&(pair.location.clone(), line.clone(), t))
-                                                .copied()
-                                                .unwrap_or(max_cap),
-                                        );
-                                    }
-                                }
-                            } else if let Some(&lc) = lk.location_capacity.get(&pair.location) {
-                                ubs.push(
-                                    model
-                                        .calendar
-                                        .loc_cap_t
-                                        .get(&(pair.location.clone(), t))
-                                        .copied()
-                                        .unwrap_or(lc),
-                                );
-                            }
-                        }
-                        let min_ub = ubs.iter().cloned().fold(f64::INFINITY, f64::min);
-                        let big_m = min_ub.max(p_min as f64).max(p_lot as f64).max(1.0);
-
-                        let yp = b.add_var(0.0, 1.0, if s_cost > 0.0 { s_cost } else { 0.0 });
-                        b.le(vec![(p_vi, 1.0), (yp, -big_m)], 0.0);
-                        if p_min > 0 {
-                            b.le(vec![(p_vi, -1.0), (yp, p_min as f64)], 0.0);
-                        }
-                        if s_time > 0.0 {
-                            if let Some(line) = prim_line {
-                                let lkey = (pair.location.clone(), line.clone());
-                                if let Some(&row) = line_row_idx.get(&(
-                                    pair.location.clone(),
-                                    line.clone(),
-                                    t,
-                                )) {
-                                    let (tb, hrs, max_cap) =
-                                        line_mode.get(&lkey).copied().unwrap_or((false, 0.0, 0.0));
-                                    let coeff = if tb {
-                                        s_time
-                                    } else if hrs > 0.0 && max_cap > 0.0 {
-                                        (max_cap / hrs) * s_time
-                                    } else {
-                                        0.0
-                                    };
-                                    if coeff > 0.0 {
-                                        b.lp.ub_rows[row].terms.push((yp, coeff));
-                                    }
-                                }
-                            }
-                        }
+            add_production_structure(model, &mut b, p, horizon_ub, &line_row_idx, &line_mode, setup_weight);
+        }
+        if pair.can_replenish && ships_per_route(model, &b, p) {
+            for &e in &model.edge_index.into[p] {
+                for t in 0..model.t_len {
+                    let (s_min, s_lot) = model.route_lots(e, t);
+                    let vi = b.lp.tr_base.unwrap_or(0) + e * model.t_len + t;
+                    if !model.protected_r.contains(&(p, t)) && b.is_free(vi) {
+                        b.add_lot_and_min(vi, horizon_ub, s_min, s_lot);
                     }
                 }
             }
-        }
-
-        if pair.can_replenish {
-            let (s_min, s_lot) = lk.shipping_lot_map.get(&key).copied().unwrap_or((0, 1));
-            if s_min > 0 || s_lot > 1 {
-                for t in 0..t_len {
-                    let r_vi = var_idx(p, t, SLOT_R, t_len);
-                    let (lo, hi) = b.lp.bounds[r_vi];
-                    if model.protected_r.contains(&(p, t)) || hi <= 0.0 || lo >= hi {
-                        continue;
-                    }
-                    if s_lot > 1 {
-                        let lot = s_lot as f64;
-                        let zr = b.add_var(0.0, z_ub(hi, horizon_ub, lot), 0.0);
-                        b.eq(vec![(r_vi, 1.0), (zr, -lot)], 0.0);
-                    }
-                    if s_min > 0 {
-                        let r_ub = if hi.is_finite() { hi } else { horizon_ub };
-                        let big_m = r_ub.min(horizon_ub).max(s_min as f64).max(s_lot as f64).max(1.0);
-                        let yr = b.add_var(0.0, 1.0, 0.0);
-                        b.le(vec![(r_vi, 1.0), (yr, -big_m)], 0.0);
-                        b.le(vec![(r_vi, -1.0), (yr, s_min as f64)], 0.0);
-                    }
+        } else if pair.can_replenish {
+            for t in 0..model.t_len {
+                let (s_min, s_lot) = model.shipping_lots(p, t);
+                let vi = var_idx(p, t, SLOT_R, model.t_len);
+                if !model.protected_r.contains(&(p, t)) && b.is_free(vi) {
+                    b.add_lot_and_min(vi, horizon_ub, s_min, s_lot);
                 }
             }
         }
-
         if pair.can_procure {
-            let (pr_min, pr_lot) = lk.procurement_lot_map.get(&key).copied().unwrap_or((0, 1));
-            if pr_min > 0 || pr_lot > 1 {
-                for t in 0..t_len {
-                    let e_vi = var_idx(p, t, SLOT_E, t_len);
-                    let (lo, hi) = b.lp.bounds[e_vi];
-                    if hi <= 0.0 || lo >= hi || model.protected_e.contains(&(p, t)) {
-                        continue;
-                    }
-                    if pr_lot > 1 {
-                        let lot = pr_lot as f64;
-                        let ze = b.add_var(0.0, z_ub(hi, horizon_ub, lot), 0.0);
-                        b.eq(vec![(e_vi, 1.0), (ze, -lot)], 0.0);
-                    }
-                    if pr_min > 0 {
-                        let e_ub = if hi.is_finite() { hi } else { horizon_ub };
-                        let big_m = e_ub.min(horizon_ub).max(pr_min as f64).max(pr_lot as f64).max(1.0);
-                        let ye = b.add_var(0.0, 1.0, 0.0);
-                        b.le(vec![(e_vi, 1.0), (ye, -big_m)], 0.0);
-                        b.le(vec![(e_vi, -1.0), (ye, pr_min as f64)], 0.0);
+            let order_cost = model.fixed_order_cost.get(&p).map(|c| c * b.lp.procurement_weight);
+            for t in 0..model.t_len {
+                let (pr_min, pr_lot) = model.procurement_lots(p, t);
+                let vi = var_idx(p, t, SLOT_E, model.t_len);
+                if !b.is_free(vi) || model.protected_e.contains(&(p, t)) {
+                    continue;
+                }
+                match order_cost.filter(|_| t < model.discrete.procurement) {
+                    None => b.add_lot_and_min(vi, horizon_ub, pr_min, pr_lot),
+                    Some(cost) => {
+                        let hi = b.lp.bounds[vi].1;
+                        if pr_lot > 1 {
+                            b.add_lot(vi, hi, horizon_ub, pr_lot);
+                        }
+                        let y = b.add_min_batch(vi, hi.min(horizon_ub), pr_min, pr_lot, cost);
+                        b.lp.order_cols.push((p, t, y));
                     }
                 }
             }
         }
     }
 
+    // Whole vehicles, like whole lots, in the discrete weeks.
+    let vehicles: Vec<usize> = b
+        .lp
+        .soft
+        .vehicles
+        .iter()
+        .filter(|((_, ship), _)| *ship < model.discrete.shipping)
+        .flat_map(|(_, cols)| cols.iter().copied())
+        .collect();
+    b.integer_cols.extend(vehicles);
+    b.integer_cols.extend(&b.lp.soft.binaries);
+    add_fixed_material(model, b.lp);
     let integer_cols = b.integer_cols;
     MilpFormulation { lp, integer_cols, continuous: false }
 }
 
-#[cfg(feature = "highs")]
-fn merge_terms(terms: &[(usize, f64)]) -> Vec<(usize, f64)> {
-    let mut m: HashMap<usize, f64> = HashMap::new();
-    for &(j, v) in terms {
-        *m.entry(j).or_insert(0.0) += v;
+/// Component quantities per run: `-fixed * Y` in the component's balance row.
+fn add_fixed_material(model: &LpModel, lp: &mut FormulatedLp) {
+    if model.bom_fixed.is_empty() {
+        return;
     }
-    let mut out: Vec<(usize, f64)> = m.into_iter().filter(|(_, v)| v.abs() > 1e-15).collect();
-    out.sort_by_key(|e| e.0);
-    out
-}
-
-#[cfg(not(feature = "highs"))]
-pub fn solve_milp(_mf: &MilpFormulation, _time_limit_secs: f64, _rel_gap: f64) -> Result<ClarabelSolveResult, OptimizerError> {
-    Err(OptimizerError::SolverError {
-        message: "このビルドには HiGHS が含まれていません（`highs` feature を有効にして再ビルドするか、solver=\"lp\" を使用してください）。".to_string(),
-        status: 5,
-        solver_message: "highs feature disabled".to_string(),
-    })
-}
-
-/// Solve with HiGHS (branch & cut). `time_limit_secs` bounds the search; the incumbent is returned.
-#[cfg(feature = "highs")]
-pub fn solve_milp(mf: &MilpFormulation, time_limit_secs: f64, rel_gap: f64) -> Result<ClarabelSolveResult, OptimizerError> {
-    use highs::{HighsModelStatus, RowProblem, Sense};
-
-    let lp = &mf.lp;
-    let n = lp.num_vars;
-    if n == 0 {
-        return Ok(ClarabelSolveResult { x: Vec::new(), bottlenecks: Vec::new() });
-    }
-    let int_set: HashSet<usize> = mf.integer_cols.iter().copied().collect();
-    let mut pb = RowProblem::default();
-    let mut cols = Vec::with_capacity(n);
-    for j in 0..n {
-        let (lo, hi) = lp.bounds[j];
-        let col = if int_set.contains(&j) {
-            pb.add_integer_column(lp.c[j], lo..hi)
-        } else {
-            pb.add_column(lp.c[j], lo..hi)
-        };
-        cols.push(col);
-    }
-    for row in &lp.eq_rows {
-        let t: Vec<_> = merge_terms(&row.terms).into_iter().map(|(j, v)| (cols[j], v)).collect();
-        pb.add_row(row.rhs..=row.rhs, t);
-    }
-    for row in &lp.ub_rows {
-        let t: Vec<_> = merge_terms(&row.terms).into_iter().map(|(j, v)| (cols[j], v)).collect();
-        pb.add_row(..=row.rhs, t);
-    }
-
-    let mut model = pb.optimise(Sense::Minimise);
-    model.set_option("output_flag", false);
-    // No HiGHS worker threads: with them, solves issued from short-lived threads could spin forever
-    // inside winpthreads (MinGW build) before branch & bound, where `time_limit` is never checked.
-    model.set_option("threads", 1);
-    model.set_option("time_limit", time_limit_secs);
-    model.set_option("mip_rel_gap", rel_gap);
-    let solved = model.solve();
-    let status = solved.status();
-    match status {
-        HighsModelStatus::Infeasible => {
-            return Err(OptimizerError::SolverError {
-                message: "制約条件を同時に満たす実行可能解が存在しません（ロット・Capacity / Fence / 初期在庫の矛盾を確認してください）。".to_string(),
-                status: 2,
-                solver_message: format!("HiGHS {status:?}"),
-            })
-        }
-        HighsModelStatus::Unbounded | HighsModelStatus::UnboundedOrInfeasible => {
-            return Err(OptimizerError::SolverError {
-                message: "目的関数が非有界（Unbounded）または実行不能です。コスト設定を確認してください。".to_string(),
-                status: 3,
-                solver_message: format!("HiGHS {status:?}"),
-            })
-        }
-        _ => {}
-    }
-    let mut x: Vec<f64> = solved.get_solution().columns().to_vec();
-    // A MILP cut off before finding any incumbent still has `n` (zero) columns, with an infinite objective.
-    if x.len() != n || (!mf.continuous && !solved.objective_value().is_finite()) {
-        return Err(OptimizerError::SolverError {
-            message: format!("MILP が解を返しませんでした（{status:?}）。時間制限内に実行可能解が見つからなかった可能性があります。"),
-            status: 4,
-            solver_message: format!("HiGHS {status:?}"),
-        });
-    }
-    for &j in &mf.integer_cols {
-        x[j] = x[j].round();
-    }
-
-    let mut bottlenecks = Vec::new();
-    if mf.continuous {
-        // LP duals (HiGHS row duals: equality rows first, then the <= rows).
-        let duals = solved.get_solution().dual_rows().to_vec();
-        let n_eq = lp.eq_rows.len();
-        for (i, row) in lp.ub_rows.iter().enumerate() {
-            if let (Some(desc), Some(&d)) = (&row.bottleneck_desc, duals.get(n_eq + i)) {
-                if d.abs() > 1e-4 {
-                    bottlenecks.push(Bottleneck {
-                        description: desc.clone(),
-                        marginal_value: (d * 10000.0).round() / 10000.0,
-                    });
+    let runs: HashMap<(usize, usize), usize> = lp.setup_cols.iter().map(|&(p, t, y)| ((p, t), y)).collect();
+    for p in 0..model.n {
+        for t in 0..model.t_len {
+            for (parent, tp, qty) in model.bom_fixed_draws(p, t) {
+                if let Some(&y) = runs.get(&(parent, tp)) {
+                    lp.eq_rows[p * model.t_len + t].terms.push((y, -qty));
                 }
             }
         }
-        return Ok(ClarabelSolveResult { x, bottlenecks });
     }
-    for row in &lp.ub_rows {
-        if let Some(ref desc) = row.bottleneck_desc {
-            if row.rhs <= 0.0 || row.rhs >= 1e15 {
-                continue;
+}
+
+/// Setup time of an item that also runs on alternate lines: a binary per line, so that each line in
+/// use loses the time and the others do not.
+fn add_line_setups(
+    model: &LpModel,
+    b: &mut Builder<'_>,
+    p: usize,
+    t: usize,
+    s_time: f64,
+    ub: f64,
+    line_row_idx: &HashMap<(String, String, usize), usize>,
+    line_mode: &HashMap<(String, String), (bool, f64, f64)>,
+) {
+    let Some(base) = b.lp.pa_base else { return };
+    let loc = &model.all_pairs[p].location;
+    let own: Vec<usize> = (0..model.alt_line_edges.len()).filter(|&e| model.alt_line_edges[e].p == p).collect();
+    let alt_col = |e: usize| base + e * model.t_len + t;
+    let primary = model.lookups.sku_to_line.get(&model.key(p)).map(|line| (None, line));
+    let alternates = own.iter().map(|&e| (Some(e), &model.alt_line_edges[e].alt_line));
+    for (alternate, line) in primary.into_iter().chain(alternates) {
+        let key = (loc.clone(), line.clone());
+        let Some(&row) = line_row_idx.get(&(key.0.clone(), key.1.clone(), t)) else { continue };
+        // Lines without items of their own are planned in quantity and have no mode entry.
+        let of = |m: &HashMap<(String, String), f64>| m.get(&key).copied().unwrap_or(0.0);
+        let mode = line_mode
+            .get(&key)
+            .copied()
+            .unwrap_or_else(|| (false, of(&model.lookups.line_hours), of(&model.lookups.line_capacity)));
+        let coeff = setup_time_coeff(Some(mode), s_time);
+        if coeff <= 0.0 {
+            continue;
+        }
+        let mut made = match alternate {
+            Some(e) => vec![(alt_col(e), 1.0)],
+            None => {
+                let mut terms = vec![(var_idx(p, t, SLOT_P, model.t_len), 1.0)];
+                terms.extend(own.iter().map(|&e| (alt_col(e), -1.0)));
+                terms
             }
-            let act: f64 = row.terms.iter().map(|&(j, v)| v * x[j]).sum();
-            if act >= row.rhs - 1e-4 {
-                bottlenecks.push(Bottleneck { description: desc.clone(), marginal_value: 1.0 });
+        };
+        let y = b.add_var(0.0, 1.0, 0.0);
+        made.push((y, -ub));
+        b.le(made, 0.0);
+        b.lp.ub_rows[row].terms.push((y, coeff));
+        b.lp.line_setups.push(LineSetup { p, alternate, t, col: y });
+    }
+}
+
+/// Production lots, minimum batch and setup (cost on `Y`, setup time on the primary line row).
+fn add_production_structure(
+    model: &LpModel,
+    b: &mut Builder<'_>,
+    p: usize,
+    horizon_ub: f64,
+    line_row_idx: &HashMap<(String, String, usize), usize>,
+    line_mode: &HashMap<(String, String), (bool, f64, f64)>,
+    setup_weight: f64,
+) {
+    let t_len = model.t_len;
+    let key = model.key(p);
+    let lk = &model.lookups;
+    let s_cost = model.setup_cost(p);
+    let y_cost = s_cost * setup_weight;
+    let s_time = lk.setup_time_map.get(&key).copied().unwrap_or(0.0);
+    let fixed_material =
+        model.bom_fixed.iter().any(|(c, f)| f.iter().zip(&model.bom_consumers[c]).any(|(&q, e)| q > 0.0 && e.0 == p));
+    let has_alt = model.alt_line_edges.iter().any(|e| e.p == p);
+    let prim_line = lk.sku_to_line.get(&key);
+    for t in 0..t_len {
+        let vi = var_idx(p, t, SLOT_P, t_len);
+        let hi = b.lp.bounds[vi].1;
+        let (mut p_min, p_lot) = model.production_lots(p, t);
+        let setups = t < model.discrete.setups;
+        if model.protected_p.contains(&(p, t)) || !b.is_free(vi) {
+            // A committed run consumes its fixed material (and none if it has to be given up).
+            if fixed_material && setups && hi > 0.0 && hi.is_finite() {
+                let y = b.add_var(0.0, 1.0, y_cost);
+                b.le(vec![(vi, 1.0), (y, -hi)], 0.0);
+                b.lp.setup_cols.push((p, t, y));
+            }
+            continue;
+        }
+        if fixed_material && setups {
+            // No run without production, which would only throw material away.
+            p_min = p_min.max(1);
+        }
+        if p_lot > 1 {
+            b.add_lot(vi, hi, horizon_ub, p_lot);
+        }
+        let per_line = has_alt && !model.legacy;
+        if setups && s_time > 0.0 && per_line {
+            let ub = if hi.is_finite() { hi.min(horizon_ub) } else { horizon_ub };
+            add_line_setups(model, b, p, t, s_time, ub, line_row_idx, line_mode);
+        }
+        if setups && (p_min > 0 || s_cost > 0.0 || (s_time > 0.0 && !per_line)) {
+            let mut ub = horizon_ub;
+            if hi.is_finite() {
+                ub = ub.min(hi);
+            }
+            if !has_alt {
+                if let Some(cap) = production_capacity_ub(model, line_mode, p, t) {
+                    ub = ub.min(cap + overtime_ub(model, b.lp, p, t));
+                }
+            }
+            let y = b.add_min_batch(vi, ub, p_min, p_lot, y_cost);
+            b.lp.setup_cols.push((p, t, y));
+            if s_time > 0.0 && !per_line {
+                if let Some(line) = prim_line {
+                    let lkey = (model.all_pairs[p].location.clone(), line.clone());
+                    if let Some(&row) = line_row_idx.get(&(lkey.0.clone(), lkey.1.clone(), t)) {
+                        let coeff = setup_time_coeff(line_mode.get(&lkey).copied(), s_time);
+                        if coeff > 0.0 {
+                            b.lp.ub_rows[row].terms.push((y, coeff));
+                        }
+                    }
+                }
             }
         }
     }
-    Ok(ClarabelSolveResult { x, bottlenecks })
+}
+
+/// Solve a [`MilpFormulation`] with HiGHS (see [`HighsRun`]).
+pub fn solve_milp(mf: &MilpFormulation, time_limit_secs: f64, rel_gap: f64) -> Result<SolveResult, OptimizerError> {
+    let cancel = Default::default();
+    HighsRun::new(&mf.lp, &mf.integer_cols, mf.continuous, rel_gap, 1, &cancel)?.solve(&mf.lp, time_limit_secs)
 }

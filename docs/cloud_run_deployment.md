@@ -53,6 +53,8 @@ gcloud run deploy "${SERVICE_NAME}" \
 > **本番運用時の推奨設定**:
 > - `--allow-unauthenticated` では、URL を知る誰でも Web コンソールと API を使えます。`GEMINI_API_KEY` を設定する場合は認証を必須にしてください。
 > - データ入力画面の内容は利用者のブラウザにだけ保存され、サーバーには残りません。
+> - 計算ごとのログは標準エラー出力に出るので、Cloud Logging で見られます。詳しさは環境変数 `SCM_LP_LOG` で変えます。
+> - `GET /runs` と `DELETE /runs/{id}` は、同じインスタンスで動いている計算だけが対象です。インスタンスが複数あると、別のインスタンスに届いた取り消しは 404 になります。一覧を使うときは `SCM_LP_ADMIN_TOKEN` を設定してください。
 > - 認証を必須にする場合は `--allow-unauthenticated` の代わりに `--no-allow-unauthenticated` を指定し、呼び出し元（Python バックエンド等）のサービスアカウントに `roles/run.invoker` 権限を付与してください。
 > - 大規模な多期間モデルを同時に複数リクエスト処理する場合は、`--cpu=4 --memory=4Gi` へのスケールアップを推奨します。
 

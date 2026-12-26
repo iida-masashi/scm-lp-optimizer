@@ -50,6 +50,7 @@ fn request() -> OptimizeRequestPayload {
             line_id: "L1".to_string(),
             max_capacity: 1000.0,
             available_hours_per_week: None,
+            ..Default::default()
         }],
         bom: vec![BomRow {
             target_location: "PLANT".to_string(),
@@ -62,6 +63,7 @@ fn request() -> OptimizeRequestPayload {
             scrap_rate: Some(0.0),
             valid_from: None,
             valid_to: None,
+            ..Default::default()
         }],
         item_locations: vec![
             ItemLocationRow {
@@ -85,6 +87,7 @@ fn request() -> OptimizeRequestPayload {
             max_storage_capacity: None,
             allocation_priority: Some(1),
             storage_capacity_uom: None,
+            ..Default::default()
         }],
         ..Default::default()
     }
@@ -131,12 +134,20 @@ fn terminal_inventory_and_ss_penalty_use_supply_unit_cost() {
     assert!((v[raw] - 4.0).abs() < 1e-12, "{v:?}");
     assert!((v[fg] - 31.0).abs() < 1e-12, "{v:?}");
 
-    let lp = formulate_lp(&model, &req.config);
     let t = model.t_len;
-    // terminal inventory: hc - 0.95 * v ; other weeks keep plain hc
+    // openSCM (legacy) terminal inventory: hc - 0.95 * v on all ending stock; other weeks plain hc
+    let mut legacy_cfg = req.config.clone();
+    legacy_cfg.legacy_openscm_parity = true;
+    let legacy = formulate_lp(&model, &legacy_cfg);
     let expect_last = costs[fg].hc - 0.95 * v[fg];
-    assert!((lp.c[var_idx(fg, t - 1, SLOT_I, t)] - expect_last).abs() < 1e-9);
-    assert!((lp.c[var_idx(fg, 0, SLOT_I, t)] - costs[fg].hc).abs() < 1e-9);
+    assert!((legacy.c[var_idx(fg, t - 1, SLOT_I, t)] - expect_last).abs() < 1e-9);
+    assert!((legacy.c[var_idx(fg, 0, SLOT_I, t)] - costs[fg].hc).abs() < 1e-9);
+
+    // Default: the credit applies only up to the safety-stock target, which is 0 here, so ending
+    // stock carries plain holding cost and no credit column exists.
+    let lp = formulate_lp(&model, &req.config);
+    assert!((lp.c[var_idx(fg, t - 1, SLOT_I, t)] - costs[fg].hc).abs() < 1e-9);
+    assert_eq!(lp.num_vars, legacy.num_vars);
     // SS penalty = max(100, min(1.0 * 31, 0.5 * 1050)) = 100
     assert!((lp.c[var_idx(fg, 0, SLOT_SS, t)] - 100.0).abs() < 1e-9);
 }

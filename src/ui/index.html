@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SCM LP Optimizer | 需給計画・設備稼働・PSI・要因診断システム</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+  <!-- Top Bar -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-badge">SCM-LP</span>
+      <div>
+        <h1>SCM LP Optimizer 需給計画・稼働率・要因診断コンソール</h1>
+        <div class="brand-sub">工場ライン週別稼働率 / 拠点間輸送 / 発注計画 / 欠品監視 / SKU別PSI明細 / 自然言語Q&amp;A</div>
+      </div>
+    </div>
+    <div class="controls">
+      <label style="font-size:11.5px; color:#a1a1aa; font-weight:600;">シナリオ選択:</label>
+      <select id="scenarioSelect" onchange="loadSelectedScenario()">
+        <option value="shortage_bottleneck">シナリオ1: 需要急増・ライン能力上限＆欠品発生ケース (要因診断デモ)</option>
+        <option value="basic_2echelon">シナリオ2: 標準2階層ネットワーク (PLANT-A ➔ DC-EAST / 欠品ゼロ)</option>
+        <option value="multi_plant_quota">シナリオ3: 2工場・2DC クォータ配分＆多段階BOMケース</option>
+      </select>
+      <label style="font-size:11.5px; color:#a1a1aa; font-weight:600;">目的関数:</label>
+      <select id="objectiveSelect" title="コスト最小化 / 利益最大化 (config.profit_maximization)">
+        <option value="cost">コスト最小化</option>
+        <option value="profit">利益最大化</option>
+      </select>
+      <label style="font-size:11.5px; color:#a1a1aa; font-weight:600;">ソルバー:</label>
+      <select id="solverSelect" title="LP: 高速・双対値あり / MILP: ロット整数・セットアップを厳密に扱う(HiGHS)">
+        <option value="lp">LP (Clarabel)</option>
+        <option value="milp">MILP (HiGHS)</option>
+      </select>
+      <button class="btn btn-outline" onclick="toggleJsonDrawer()">入力JSON編集 / 読込</button>
+      <button class="btn btn-primary" onclick="runOptimization()">最適化を実行</button>
+      <button class="btn btn-outline" id="cancelButton" style="display:none;" onclick="cancelOptimization()">取り消し</button>
+      <span id="solverStatusPill" class="status-pill">READY</span>
+    </div>
+  </header>
+
+  <!-- Collapsible JSON Input Editor / File Uploader -->
+  <div id="jsonDrawer" class="json-drawer">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+      <div style="font-size:12.5px; font-weight:700; color:var(--text-main);">
+        入力ペイロード (OptimizeRequestPayload JSON) — 直接編集して「最適化を実行」を押すと再計算されます
+      </div>
+      <div style="display:flex; gap:8px;">
+        <input type="file" id="jsonFileInput" accept=".json" style="font-size:12px;" onchange="uploadJsonFile(event)" />
+        <button class="btn btn-sm btn-outline" onclick="downloadCurrentJson()">JSON保存</button>
+        <button class="btn btn-sm btn-outline" onclick="toggleJsonDrawer()">閉じる</button>
+      </div>
+    </div>
+    <textarea id="requestJsonArea" rows="12" style="width:100%; font-family:Consolas, monospace; font-size:12px;"></textarea>
+  </div>
+
+  <!-- 3 Screen Navigation Tabs -->
+  <nav class="nav-tabs">
+    <button class="nav-tab active" id="tabBtn-summary" onclick="switchTab('summary')">
+      1. 全体サマリ（ライン稼働率・拠点間輸送・発注・欠品）
+      <span id="badgeShortageCount" class="tab-badge">0</span>
+    </button>
+    <button class="nav-tab" id="tabBtn-psi" onclick="switchTab('psi')">
+      2. SKUレベル PSI 明細・在庫推移
+      <span id="badgeSkuCount" class="tab-badge">0 SKU</span>
+    </button>
+    <button class="nav-tab" id="tabBtn-qa" onclick="switchTab('qa')">
+      3. 自然言語 Q&amp;A・欠品要因診断 (Root-Cause &amp; What-If)
+      <span id="badgeDiagCount" class="tab-badge">診断</span>
+    </button>
+    <button class="nav-tab" id="tabBtn-data" onclick="switchTab('data')">
+      4. データ入力（マスタ・トランザクション）
+    </button>
+  </nav>
+
+  <!-- Main Content -->
+  <main class="container">
+
+    <!-- =====================================================================
+         SCREEN 1: 全体サマリ（工場ライン稼働率・拠点間輸送・発注・欠品）
+         ===================================================================== -->
+    <section id="screen-summary" class="screen active">
+      <!-- Top KPI Cards -->
+      <div class="kpi-grid" id="summaryKpiGrid"></div>
+
+      <div class="card" id="costCard" style="display:none;">
+        <div class="card-title">コスト内訳</div>
+        <div id="runInfo" style="color:var(--text-muted); font-size:12px; margin-bottom:6px;"></div>
+        <div class="table-wrap" id="costTableContainer"></div>
+        <div id="costNote" style="color:var(--text-muted); font-size:12px; margin-top:6px;"></div>
+      </div>
+
+      <div class="card" id="warningsCard" style="display:none;">
+        <div class="card-title" id="warningsTitle"></div>
+        <div id="warningsList" style="max-height:160px; overflow:auto; font-size:12px; margin-top:6px;"></div>
+      </div>
+
+      <!-- Row 1: Production Line Weekly Utilization -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">1. 生産工場・製造ライン別の週次稼働率（Capacity Utilization &amp; Shadow Price）</div>
+            <div class="card-desc">
+              各工場の製造ラインにおける週別の稼働率（%）、使用時間/稼働可能時間（h）、生産数量/上限数量、および能力制約の潜在価格（Shadow Price）を表示します。
+            </div>
+          </div>
+          <div style="display:flex; gap:8px; align-items:center;">
+            <span class="badge badge-green">0〜79%: 適正</span>
+            <span class="badge badge-amber">80〜99%: 高負荷</span>
+            <span class="badge badge-red">100%: ボトルネック上限</span>
+          </div>
+        </div>
+        <div id="lineUtilChartContainer" style="margin-bottom:14px;"></div>
+        <div class="table-wrap" id="lineUtilTableContainer"></div>
+      </div>
+
+      <!-- Row 2: Inter-location Transport & External Procurement -->
+      <div class="grid-2">
+        <!-- Inter-location Transport -->
+        <div class="card" style="margin-bottom:0;">
+          <div class="card-header">
+            <div>
+              <div class="card-title">2. 拠点間の輸送量（Inter-Location Transport Flows）</div>
+              <div class="card-desc">発拠点（From）➔ 着拠点（To）× 品目（SKU）ごとの週別輸送数量と輸送リードタイム</div>
+            </div>
+            <div>
+              <select id="transportWeekMode" onchange="renderTransportSection()">
+                <option value="arrival">着拠点の到着週ベース (Arrival Week)</option>
+                <option value="ship">発拠点の出荷週ベース (Ship Week)</option>
+              </select>
+            </div>
+          </div>
+          <div id="transportChartContainer" style="margin-bottom:12px;"></div>
+          <div class="table-wrap" id="transportTableContainer"></div>
+        </div>
+
+        <!-- External Order / Procurement -->
+        <div class="card" style="margin-bottom:0;">
+          <div class="card-header">
+            <div>
+              <div class="card-title">3. サプライヤー発注量・調達入荷量（Order Release &amp; Procurement）</div>
+              <div class="card-desc">外部調達品目（原材料・購買品）の週別発注リリース量（order_release_qty）と入荷予定</div>
+            </div>
+          </div>
+          <div id="procurementChartContainer" style="margin-bottom:12px;"></div>
+          <div class="table-wrap" id="procurementTableContainer"></div>
+        </div>
+      </div>
+
+      <!-- Row 3: Shortage & Bottleneck Alert Table -->
+      <div class="card" style="margin-top:16px;">
+        <div class="card-header">
+          <div>
+            <div class="card-title">4. 欠品量（Shortage）・安全在庫割れ ＆ ボトルネック原因一覧</div>
+            <div class="card-desc">
+              需要に対して供給が不足した拠点・SKU・週の一覧と上流主因です。「SKU明細」または「要因診断」へ直接遷移できます。
+            </div>
+          </div>
+        </div>
+        <div class="table-wrap" id="shortageTableContainer"></div>
+      </div>
+
+      <!-- Row 4: demand classes, handling, vehicles, sourcing (only what the input asks for) -->
+      <div class="card" id="detailCard" style="margin-top:16px; display:none;">
+        <div class="card-header">
+          <div>
+            <div class="card-title">5. 需要区分別の充足・荷役・輸送手段・供給元の配分・品目の代替</div>
+          </div>
+        </div>
+        <div id="detailContainer"></div>
+      </div>
+    </section>
+
+    <!-- =====================================================================
+         SCREEN 2: SKUレベル PSI 明細・在庫推移画面
+         ===================================================================== -->
+    <section id="screen-psi" class="screen">
+      <div class="card">
+        <div class="card-header" style="margin-bottom:0; padding-bottom:0; border-bottom:none;">
+          <div>
+            <div class="card-title">SKUレベル 週次 PSI（Production / Supply / Inventory）明細フィルタ</div>
+            <div class="card-desc">拠点・品目（SKU）・ステータスで絞り込み、期首在庫から入庫・需要・出荷・期末在庫・安全在庫・欠品までの物質収支を確認します。</div>
+          </div>
+          <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center;">
+            <label style="font-size:12px; font-weight:600; color:var(--text-secondary);">拠点:</label>
+            <select id="psiFilterLoc" onchange="renderPsiScreen()"></select>
+            <label style="font-size:12px; font-weight:600; color:var(--text-secondary);">品目 (SKU):</label>
+            <select id="psiFilterSku" onchange="renderPsiScreen()"></select>
+            <label style="font-size:12px; font-weight:600; color:var(--text-secondary);">状態フィルタ:</label>
+            <select id="psiFilterStatus" onchange="renderPsiScreen()">
+              <option value="all">すべて表示</option>
+              <option value="shortage">欠品発生 (Shortage &gt; 0) のみ</option>
+              <option value="ss_deficit">安全在庫割れ (SS Deficit &gt; 0) のみ</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div id="psiCardsContainer"></div>
+    </section>
+
+    <!-- =====================================================================
+         SCREEN 3: AI 自然言語 Q&A・欠品原因診断画面
+         ===================================================================== -->
+    <section id="screen-qa" class="screen">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">自然言語問い合わせ ＆ 決定論的・欠品要因診断（Root-Cause Tracer）</div>
+            <div class="card-desc">
+              「なぜ欠品が発生するのか？」「どのラインがボトルネックか？」「どうすれば欠品を解消できるか？」などを自然言語で問い合わせできます。<br/>
+              ソルバーが下流の欠品から上流の輸送LT・製造ライン能力・BOM原材料・ロット制約までを逆探索し、ファクト数値と解消シミュレーション（What-If 処方箋）を提示します。
+            </div>
+          </div>
+          <div style="display:flex; align-items:center; gap:8px;">
+            <input type="password" id="geminiApiKeyInput" placeholder="Gemini API Key (任意・未入力時は内蔵エンジンで即答)" style="width:310px; font-size:12px;" />
+          </div>
+        </div>
+
+        <!-- Quick Question Chips -->
+        <div style="font-size:11.5px; color:var(--text-muted); font-weight:600; margin-bottom:6px;">定型質問テンプレート:</div>
+        <div class="chip-list">
+          <span class="chip" onclick="askPreset('なぜ欠品が発生するのか？上流のボトルネックやリードタイムも含めて原因を教えて')">[欠品要因] なぜ欠品が発生するのか？原因を教えて</span>
+          <span class="chip" onclick="askPreset('どの生産工場・製造ラインがボトルネック（稼働率上限）になっているか？')">[設備稼働] どの製造ラインがボトルネックになっているか？</span>
+          <span class="chip" onclick="askPreset('欠品を解消するにはどうすればいいか？具体的な対策と必要能力を教えて')">[対策立案] 欠品を解消するための対策（What-If）を教えて</span>
+          <span class="chip" onclick="askPreset('拠点間の輸送量とサプライヤーへの発注量のスケジュールを教えて')">[輸送・発注] 拠点間輸送量と発注量のスケジュールは？</span>
+          <span class="chip" onclick="askPreset('FG-1 と RAW-1 のSKU別の在庫推移とPSI明細を教えて')">[PSI確認] FG-1 と RAW-1 のPSI明細を教えて</span>
+        </div>
+
+        <!-- Input Bar -->
+        <div class="qa-box">
+          <input type="text" id="qaQuestionInput" placeholder="例: なぜ DC-EAST の FG-1 で欠品が発生するのか？どのラインを増強すべきか？" onkeydown="if(event.key==='Enter') submitQuestion();" />
+          <button class="btn btn-primary" onclick="submitQuestion()">質問・要因診断を実行</button>
+        </div>
+
+        <!-- What-If One-Click Prescriptions -->
+        <div id="qaWhatIfContainer" style="margin-bottom:14px;"></div>
+
+        <!-- Answer Markdown Output -->
+        <div id="qaAnswerContainer" class="md-output">
+          上の定型質問ボタンをクリックするか、自然言語で質問を入力してください。
+        </div>
+      </div>
+
+      <!-- Visual Root-Cause Chain Cards -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">検出された欠品・安全在庫割れの因果トレース一覧（Upstream Root-Cause Chains）</div>
+            <div class="card-desc">ソルバーが自動検出した各課題の「発生箇所 ➔ 輸送ルート ➔ 工場ライン能力 ➔ 原材料調達」の因果ステップ一覧</div>
+          </div>
+        </div>
+        <div id="rootCauseChainsContainer"></div>
+      </div>
+    </section>
+
+    <!-- =====================================================================
+         SCREEN 4: マスタ・トランザクション入力
+         ===================================================================== -->
+    <section id="screen-data" class="screen">
+      <div class="card">
+        <div class="card-title">マスタ・トランザクション入力</div>
+        <div class="card-desc">
+          入力内容はこのブラウザに自動保存されます。「最適化を実行」で入力中のデータをそのまま計算します。
+          * は必須、(利益) は利益最大化でだけ使う項目です。
+        </div>
+        <div class="data-toolbar" style="margin-top:10px;">
+          <button class="btn btn-sm btn-outline" onclick="newDataset()">新規（空データ）</button>
+          <button class="btn btn-sm btn-outline" onclick="loadSavedDataset()">保存データを読込</button>
+          <button class="btn btn-sm btn-outline" onclick="downloadCurrentJson()">全データをJSON保存</button>
+          <label style="font-size:12px;">JSON読込 <input type="file" accept=".json" onchange="uploadJsonFile(event)" /></label>
+          <span id="dataSaveStatus" style="font-size:11.5px; color:var(--text-muted);"></span>
+        </div>
+        <div class="data-toolbar" id="dataTableButtons"></div>
+        <div class="data-toolbar">
+          <input type="text" id="dataFilter" placeholder="絞り込み（部分一致）" oninput="dataPage = 0; renderDataGrid()" />
+          <button class="btn btn-sm btn-outline" onclick="addDataRow()">行を追加</button>
+          <button class="btn btn-sm btn-outline" onclick="exportCsv()">CSV出力</button>
+          <label style="font-size:12px;">CSV読込（表を置き換え） <input type="file" accept=".csv" onchange="importCsv(event)" /></label>
+          <button class="btn btn-sm btn-outline" onclick="pageData(-1)">前へ</button>
+          <button class="btn btn-sm btn-outline" onclick="pageData(1)">次へ</button>
+          <span id="dataPageInfo" style="font-size:11.5px; color:var(--text-muted);"></span>
+        </div>
+        <div class="data-grid-wrap"><table class="data-grid" id="dataGrid"></table></div>
+      </div>
+    </section>
+
+  </main>
+
+  <script src="app.js"></script>
+  <script src="summary.js"></script>
+  <script src="psi.js"></script>
+  <script src="qa.js"></script>
+  <script src="data.js"></script>
+</body>
+</html>

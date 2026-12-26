@@ -6,10 +6,25 @@ use clarabel::solver::{
 use crate::lp_model::FormulatedLp;
 use crate::schema::{Bottleneck, OptimizerError};
 
-pub struct ClarabelSolveResult {
+/// Primal solution and dual-based (or binding-row) bottlenecks, from any backend.
+pub struct SolveResult {
     pub x: Vec<f64>,
     pub bottlenecks: Vec<Bottleneck>,
+    pub status: String,
+    /// Stopped by the time limit with the best solution so far.
+    pub time_limit_reached: bool,
+    /// Relative gap to the best bound (MILP).
+    pub mip_gap: Option<f64>,
 }
+
+impl SolveResult {
+    pub(crate) fn optimal(x: Vec<f64>, bottlenecks: Vec<Bottleneck>) -> Self {
+        Self { x, bottlenecks, status: "optimal".to_string(), time_limit_reached: false, mip_gap: None }
+    }
+}
+
+/// Former name of [`SolveResult`] (kept for API compatibility).
+pub type ClarabelSolveResult = SolveResult;
 
 /// Build a CSC matrix from (row, col, val) triplets.
 /// Combines duplicate (row, col) entries by summing their values.
@@ -54,13 +69,10 @@ fn triplets_to_csc(
 }
 
 /// Solve the formulated LP using Clarabel's interior-point solver.
-pub fn solve_lp_clarabel(formulation: &FormulatedLp) -> Result<ClarabelSolveResult, OptimizerError> {
+pub fn solve_lp_clarabel(formulation: &FormulatedLp) -> Result<SolveResult, OptimizerError> {
     let n = formulation.num_vars;
     if n == 0 {
-        return Ok(ClarabelSolveResult {
-            x: Vec::new(),
-            bottlenecks: Vec::new(),
-        });
+        return Ok(SolveResult::optimal(Vec::new(), Vec::new()));
     }
 
     let mut triplets: Vec<(usize, usize, f64)> = Vec::new();
@@ -171,7 +183,7 @@ pub fn solve_lp_clarabel(formulation: &FormulatedLp) -> Result<ClarabelSolveResu
                 }
             }
 
-            Ok(ClarabelSolveResult { x, bottlenecks })
+            Ok(SolveResult::optimal(x, bottlenecks))
         }
         SolverStatus::PrimalInfeasible | SolverStatus::AlmostPrimalInfeasible => {
             Err(OptimizerError::SolverError {

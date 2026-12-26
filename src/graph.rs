@@ -111,26 +111,23 @@ pub fn supplier_to_consumer_order(
         }
     }
 
-    let mut remaining: HashMap<usize, HashSet<usize>> = (0..n)
-        .map(|p| (p, consumers_of.get(&p).cloned().unwrap_or_default()))
-        .collect();
-    let mut ready: Vec<usize> = (0..n)
-        .filter(|p| remaining.get(p).map_or(true, |s| s.is_empty()))
-        .collect();
-    let mut order = Vec::with_capacity(n);
-    let mut seen = HashSet::with_capacity(n);
-
-    while let Some(node) = ready.pop() {
-        if seen.contains(&node) {
-            continue;
+    // Consumers not yet in the order per supplier, and the suppliers of each consumer in ascending order.
+    let mut remaining = vec![0usize; n];
+    let mut suppliers_of: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for p in 0..n {
+        for &consumer in consumers_of.get(&p).into_iter().flatten() {
+            remaining[p] += 1;
+            suppliers_of[consumer].push(p);
         }
-        seen.insert(node);
+    }
+    let mut ready: Vec<usize> = (0..n).filter(|&p| remaining[p] == 0).collect();
+    let mut order = Vec::with_capacity(n);
+    while let Some(node) = ready.pop() {
         order.push(node);
-        for p in 0..n {
-            if let Some(rem) = remaining.get_mut(&p) {
-                if rem.remove(&node) && rem.is_empty() && !seen.contains(&p) {
-                    ready.push(p);
-                }
+        for &p in &suppliers_of[node] {
+            remaining[p] -= 1;
+            if remaining[p] == 0 {
+                ready.push(p);
             }
         }
     }

@@ -35,6 +35,8 @@ $$SS^{\text{target}}_{p, t} = \sum_{j=1}^{\lfloor W_p^{\text{ss}} \rfloor} \tild
 
 ※計画ホライズン末尾（$t + j \ge T$）を超える期間については、直近 $K$ 週（デフォルト $K=4$ 週、`terminal_lookback_weeks` で変更可）の平均実効需要を外挿してターゲット維持を図ります。
 
+`safety_stock_qty` があるときは、週ごとにこの数量と上の値の大きいほうを目標にします。`max_inventory_qty` があるときは、目標をその値までに抑えます。
+
 ---
 
 ## 3. 決定変数 (Decision Variables)
@@ -51,9 +53,12 @@ $$SS^{\text{target}}_{p, t} = \sum_{j=1}^{\lfloor W_p^{\text{ss}} \rfloor} \tild
 
 ### 3.2 拡張変数
 7. $TR_{e, t}$: **ネットワーク設計用・輸送エッジ別流量変数**
-   - クォータ比率固定（`quota_pct`）が使われていない場合（かつ `formulation_mode = "scipy"` の場合）、複数供給元からの最適ルート選択を可能にするため、各輸送ルート $e = (p_{\text{src}} \to p_{\text{dst}})$ ごとに週 $t$（着地到着週基準）の輸送量 $TR_{e, t} \ge 0$ を導入します。
+   - `formulation_mode = "scipy"` の場合、クォータ比率固定（`quota_pct`）でない着地について、各輸送ルート $e = (p_{\text{src}} \to p_{\text{dst}})$ ごとに週 $t$（着地到着週基準）の輸送量 $TR_{e, t} \ge 0$ を導入します。`dynamic_sourcing: false`（既定）では、着地ごとに選んだ1経路だけが対象です。クォータの着地は $R$ に比率を掛けて引き当て、$TR$ は使いません。クォータだけのモデルと、クォータを含む `legacy_openscm_parity` では、$TR$ を作りません。
 8. $D^P_{p, t}, D^R_{p, t}$: **計画安定化（Plan Stability）L1偏差変数**
    - `plan_stability_lambda` ($\lambda > 0$) が設定されている場合、前回計画値（入力 `facts` の `production_qty`, `replenishment_qty`）からの絶対変動量 $|P_{p, t} - P^{\text{prev}}_{p, t}|$, $|R_{p, t} - R^{\text{prev}}_{p, t}|$ を表す補助変数です。
+9. $O, M, G, X, Y$: 能力の拡張、最低稼働の未達、保管能力の超過、最大在庫の超過、安全在庫の割合評価の変数。指定があるときだけ加えます（5.3.2）。
+10. 需要区分、荷役、輸送手段、配分、数量別の単価の変数。指定があるときだけ加えます（5.3.3〜5.3.6）。
+11. 有効期限、後継品、固定した計画の不足の変数。指定があるときだけ加えます（5.3.8〜5.3.10）。
 
 ---
 
@@ -67,16 +72,23 @@ $$\min \sum_{p=0}^{N-1} \sum_{t=0}^{T-1} \left( c^P_{p, t} P_{p, t} + c^R_{p, t}
 - **在庫保管コスト $c^I_{p, t}$**:
   - 拠点に原価比例保管費率 `holding_cost_rate`（**年率**）があり、品目に原価 `cost` がある場合は $(r^{\text{hold}}_{\text{loc}} / 52) \times \text{cost}_p$（週次換算）。
   - それ以外は拠点の `holding_cost`、未指定時は `config.holding_cost`（デフォルト `1.0`）。
+  - `holding_cost_basis = "average"` では、コストを $c^I (I_{p,t-1}+I_{p,t})/2$ とします。係数は最終週だけ $c^I/2$、他の週は $c^I$ です（期首在庫の分は定数なので、目的関数には含めません）。
 - **生産コスト $c^P_{p, t}$**: **付加価値**（品目原価 − 子部品原価合計。子部品係数は `quantity/(1−scrap)/yield`、子の原価は `cost` → `procurement_unit_cost`、負値は 0）に `variable_manufacturing_cost` を加算。BOM を持たない品目は `item_locations.cost`、未指定時は `config.production_cost`（デフォルト `5.0`）。
 - **外部調達コスト $c^E_{p, t}$**: `item_locations.procurement_unit_cost` ➔ `item_locations.cost` ➔ `config.procurement_cost`（デフォルト `0.1`）の優先順。
 - **輸送補充コスト $c^R_{p, t}$ / $c^{\text{tr}}_e$**: ルートの `transport_cost_per_unit`、未指定時は `config.replenishment_cost`（デフォルト `2.0`）。
 - **品切れペナルティ $c^U_{p, t}$**:
-  - コスト最小化（`profit_maximization = false`、既定）: $\max(\text{price}_p, w_{\text{short}})$（ただし $w_{\text{short}}$ は `config.shortage_penalty`、デフォルト `1000.0`）。
+  - コスト最小化（`profit_maximization = false`、既定）: $\max(\text{price}_p, w_{\text{short}})$（ただし $w_{\text{short}}$ は `config.shortage_penalty`、デフォルト `1000.0`）。`item_locations.shortage_penalty` があれば、その値に置き換えます。
   - 利益最大化モード（`profit_maximization = true`）: 週別の純単価 $\max(0,\ \text{price}_{p,t} - s_p)$。$\text{price}_{p,t}$ は `facts.unit_price`、なければ `item_locations.price`、$s_p$ は `variable_selling_cost`。単価がなければ $w_{\text{short}}$。安全在庫割れペナルティの上限には `item_locations.price` による品目単位の値を使います。
   - **バックオーダー品目 (`backorder_skus`)**: 繰り越し1週間あたり `config.backlog_penalty_per_week`（デフォルト `50.0`）が加算され、さらにホライズン最終週 $t = T-1$ の未解消バックオーダーには `shortage_cost` が課されます。
 - **安全在庫割れペナルティ $c^{SS}_{p, t}$**: `config.ss_violation_penalty`（デフォルト `100.0`）。
 
 ---
+
+### 4.0 コストの重み (`config.cost_weights`)
+
+種別 $k$ の係数に重み $w_k \ge 0$（既定 1.0）を掛けます。$c^{SS}$ などの派生する係数は、重みを掛ける前の単価から求めてから、その種別の重みを掛けます。終端在庫の評価単価だけは、重み付きの単価で計算した供給単位コスト $v^w_p$ を使い、$\min(\text{評価単価},\ 0.99\,v^w_p)$ とします。
+
+`cost_summary` は、重みを掛ける前の係数で各項を種別ごとに集計したものです。重みがすべて 1.0 のとき、`solver_solution.total` は目的関数値と一致します（丸めと、平均在庫基準での期首在庫の定数、確定セルを緩めたときの報酬を除く）。
 
 ### 4.1 利益最大化モードの追加ルール
 
@@ -120,6 +132,71 @@ $$I_{p, t} - I_{p, t-1} - P_{p, t} - R_{p, t} - E_{p, t - LT^{\text{proc}}_p} - 
 - `locations.max_storage_capacity` が設定されている拠点では、当該拠点の全品目の期末在庫合計が保管能力を超えません：
   $$\sum_{p \in P_{\text{loc}}} I_{p, t} \le \text{StorageCap}_{\text{loc}}$$
 
+5.2 と 5.3 の制約は、`config.constraints` の `production_capacity` / `storage_capacity` で外せます。
+
+### 5.3.1 週別の上限（`quantity_limits` / `transport_capacities` / 最大ロット / `calendar_closures`）
+- **1つの数量への上限**は、変数の上界にします。生産は $P_{p,t}$、発注は $E_{p,t}$（発注週）、期末在庫は $I_{p,t}$、経路 $e$ の輸送は出荷週 $t$ に対する $f_{e,\,t+LT^{\text{tr}}_e}$ です。最大ロットは毎週の上限、休業週は上限 0 として扱います。同じ数量に複数の上限があれば、最も小さい値を使います。
+- 経路 $e$ の輸送量 $f_{e,t}$ は、動的調達では $TR_{e,t}$、それ以外では $\text{mult}_e\,R_{p_{\text{dst}},t}$ です。
+- **輸送能力**（単位換算 $a_e = 1/\text{factor}$）: $\displaystyle\sum_{e \in \text{区間}} a_e\, f_{e,\,t+LT^{\text{tr}}_e} \le \text{Cap}_t$
+- **総入庫**: $P_{p,t} + R_{p,t} + E_{p,\,t-LT^{\text{proc}}_p} + SR_{p,t} \le \text{Max}_{p,t}$。下限は $\ge \text{Min}_{p,t} - S_{p,t}$（$S \ge 0$、単価は $c^{SS}_p$）。
+- **在庫の下限**: $SS^{\text{target}}_{p,t}$ をこの値まで引き上げます。
+- 1つの数量への上限は、ロットの倍数に切り下げてから使います（丸めの後に作れる最大量と LP の上限を一致させるため）。
+- 確定数量が上限を超えるセルでは、上限を確定数量まで引き上げ、警告 `firm_exceeds_limit` を返します。
+- 在庫の上限が原因で実行不能になったときは、在庫の超過量の合計を最小にする問題を解き、守れないセルを入力エラーで示します。
+
+### 5.3.2 費用を払って超えられる制約（`lp_model/soft.rs`）
+指定のある制約にだけ、超過・未達の量を表す変数（0 以上）を加えます。
+- **能力の拡張** $O_{\text{line},t} \le \text{max\_overtime}$: ライン能力の行の左辺に $-O$ を加えます。拠点能力の行にも、数量に換算して加えます。費用は $\text{overtime\_cost}\cdot O$ です。
+- **最低稼働** $M_{\text{line},t}$: $\text{使用量}_{\text{line},t} + M_{\text{line},t} \ge \min(\text{min\_usage},\ \text{通常能力}_t)$。使用量は代替ラインとしての生産を含みます。
+- **保管能力の超過** $G_{l,t} \le \text{max\_storage\_overflow}$: 保管能力の行の左辺に $-G$ を加えます。
+- **最大在庫** $X_{p,t}$: $I_{p,t} - X_{p,t} \le \text{max\_inventory\_qty}_p$。
+- **安全在庫の割合評価**（`safety_stock_basis = "ratio"`）: $SS_{p,t} - Y_{p,t,k} \le 0.2\,k\,SS^{\text{target}}_{p,t}$（$k=1,\dots,4$）。$Y$ の単価は $0.2\,c^{SS}_p$ です。不足が目標の 20% 増えるごとに、1個あたりのペナルティが基本の 1.0 倍から 1.8 倍まで上がります。不足をそのまま目標で割って評価すると、目標の大きい品目ほど1個あたりが安くなり、不足がその品目に集まります。
+
+整数計画では、LP が拡張を使った週だけ、最大拡張量までの切り上げを認めます。最大在庫と保管能力には丸めの後の調整がなく、ロットの切り上げで超えた量は応答に出します。
+
+### 5.3.3 需要区分と最大遅延（`lp_model/demand.rs`）
+- 品目 $p$ の需要を区間 $k$（区分と数量の範囲）に分け、区間ごとの欠品 $u_{p,k,t} \ge 0$ を加えます。$\sum_k u_{p,k,t} = U_{p,t}$、繰り越さない品目では $u_{p,k,t} \le d_{p,k,t}$ です。
+- 倍率 $f_k$ の区間の欠品と繰り越しの単価は、品目の単価の $f_k$ 倍です。
+- 最大遅延 $m$ 週の品目では、期限を過ぎた需要を納入をあきらめた量に移し、欠品の単価を掛けます。
+- **厳密な優先順位**（`demand_priority = "strict"`）: 優先順位の順に、その段階の欠品の費用を最小にし、最小値（相対の許容誤差は `lp` が $10^{-6}$、`highs` と `milp` が $10^{-9}$）を上限として固定して次に進みます。`highs` は前の段階の解から続けて解き、`milp` は前の段階の解を初期解にします。最後に本来の目的関数を最小にします。MILP の制限時間は各段階で等分します。
+
+### 5.3.4 荷役と輸送手段（`lp_model/logistics.rs`）
+- **荷役能力**: 拠点 $l$ の週 $t$ の入庫（輸送・調達の入荷、入荷予定）と出庫（他拠点への出荷、需要への納入）の合計を、単位換算して $\text{Cap}_{l,t}$ 以下にします。荷役の単価は、対応する数量の費用になります。
+- **輸送手段**: 区間の出荷週ごとに、車種 $v$ の台数 $n_{v,t} \ge 0$ を加えます。$\sum_e a_e f_{e,t} \le \sum_v \text{cap}_v\, n_{v,t}$、$n_{v,t} \le \text{max}_v$、費用は $\text{fixed}_v\, n_{v,t}$ です。$n$ は MILP では整数、LP では連続です。最終計画では、出荷量を運べる最も安い整数の組み合わせで計算します。
+
+### 5.3.5 供給元の配分（`lp_model/sourcing.rs`）
+有効期間の先頭から週 $t$ までの供給元 $s$ の累計を $Q_{s,t}$、目標の割合を $\sigma_s$ とします。
+$$Q_{s,t} - \sigma_s \sum_{s'} Q_{s',t} = O^+_{s,t} - O^-_{s,t}, \qquad O^\pm \ge 0$$
+$O^+$ と $O^-$ に `over_penalty` と `under_penalty` を掛けます。既定は $\min(\text{ss\_violation\_penalty},\ 0.5\,c^U_p)$ です。累計で比べるので、経路が交互にロットを出しても、割合が合えばペナルティは付きません。
+
+### 5.3.6 数量別の単価（`lp_model/tiers.rs`）
+閾値 $A_j$ で単価が $\Delta_j$ 変わるとき、超えた量 $W_{j,t}$ に $\Delta_j$ を掛けます。
+- 上がる単価（$\Delta_j>0$）: $W_{j,t} \ge q_t - A_j$、$W_{j,t}\ge 0$。連続変数だけで正しい費用になります。
+- 下がる単価（$\Delta_j<0$、MILP のみ）: 二値変数で、数量が $A_j$ を超えたときだけ $W_{j,t}>0$ を認めます。
+
+### 5.3.7 変動幅の上限（`plan_change_limits`）
+前回の計画値 $q^{\text{prev}}$ と幅 $\delta$ から、$q^{\text{prev}}-\delta \le q \le q^{\text{prev}}+\delta$ とします。上側は必ず守ります。下側は、能力や材料が足りないときに、欠品より高い単価を払って下回れます。
+
+### 5.3.8 有効期限（`lp_model/shelf_life.rs`）
+使える週数を $L$（`shelf_life_weeks` − `min_remaining_shelf_life_weeks`）、週 $t$ の入荷と生産の合計を $A_{p,t}$、週 $t$ 末にまだ使える期首在庫を $B_{p,t}$ とします。古い在庫から先に使うので、使える在庫は最近の入荷だけで決まります。
+$$I_{p,t} \le X^{\text{old}}_{p,t} + \sum_{r=t-L+2}^{t} A_{p,r} + B_{p,t}$$
+- `expired_stock = "dispose"`: $X^{\text{old}}=0$ とし、超える分を廃棄します。廃棄量 $W_{p,t}$ を在庫収支から引いてペナルティを掛けます。$W$ の累計は、期限に達した入荷の累計までに限ります。使える在庫を、保管費を減らすために捨てる計画を防ぐためです。
+- `expired_stock = "continue"`: $X^{\text{old}}$ を期限切れのまま持つ量とし、1個・1週ごとにペナルティを掛けます。
+
+ペナルティの単価は `expired_stock_penalty`、既定は供給単位コストです（利益最大化では安全在庫ペナルティの上限で頭打ち）。最終計画でも、丸めた後の数量から同じ式で期限切れの量を計算し直します。
+
+### 5.3.9 後継品（`lp_model/substitution.rs`）
+旧品 $a$ から後継品 $b$ への代替量 $S_{a,b,t} \ge 0$ を、$a$ の在庫収支に $+S$、$b$ の在庫収支に $-\rho S$ として加えます（$\rho$ は `ratio`）。$S$ は、その週の $a$ の需要と部品としての使用量の合計までです。
+- 切り替え後の週では、$a$ の新しい生産と調達を 0 に固定します。
+- 残在庫がある間は旧品を使い、代替は後の週に寄せます。
+- 需要の伝播では、切り替え後の旧品の需要を後継品に移します。
+
+### 5.3.10 固定する計画とデプロイメント（`lp_model/freeze.rs`）
+- `planning_scope` の範囲の外、およびデプロイメントの生産と調達は、$P$・$R$・$E$ を `facts` の値に固定します。能力や上限を超える固定数量は、制約の右辺をその量まで広げて認めます。
+- 固定した計画に必要な引当 $N_{p,t}$ を賄えない量 $V_{p,t}\ (0 \le V \le N)$ を在庫収支に加えます。単価は、`fixed_demand = "demand"` では品目の欠品ペナルティ、`"hard"` では最大の欠品ペナルティの 100 倍です。
+- `external_stock = "ignore"` では、範囲の外の供給元に、費用のない供給を加えます。
+- `deployment_rule` が `"proportional"` か `"priority"` のときは、需要区分の厳密な優先順位（5.3.3）と同じように段階的に解きます。欠品の合計と早い週の欠品を先に最小にし、次に配分の目標、最後に本来の目的関数を最小にします。
+
 ### 5.4 安全在庫フロア制約
 $$I_{p, t} + SS_{p, t} \ge SS^{\text{target}}_{p, t} \quad \Longleftrightarrow \quad -I_{p, t} - SS_{p, t} \le -SS^{\text{target}}_{p, t}$$
 
@@ -132,30 +209,36 @@ $$I_{p, t} + SS_{p, t} \ge SS^{\text{target}}_{p, t} \quad \Longleftrightarrow \
 
 ## 6. シャドウプライス（潜在価格 / ボトルネック抽出）
 
-Clarabel の主双対内点法により得られた双対変数（Dual Variables）から、ライン能力・拠点能力・保管能力の各不等式制約に対する限界価値（Shadow Price = 右辺の能力を1単位増やしたときの目的関数改善額、`marginal_value`: $\pi$）を抽出します。
+Clarabel の主双対内点法により得られた双対変数（Dual Variables）から、ライン能力・拠点能力・保管能力・輸送能力・総入庫の各不等式制約に対する限界価値（Shadow Price = 右辺の能力を1単位増やしたときの目的関数改善額、`marginal_value`: $\pi$）を抽出します。
 - $|\pi| > 10^{-4}$ となる制約を、アクティブなボトルネック（`bottlenecks`）として出力します。
 
 ---
 
 ## 7. ポスト処理パイプライン (Post-Processing Pipeline)
 
-連続LPの最適解 $x^*$ を実務の離散ロット制約に適合させるため、以下の4段階の決定論的ポスト処理を実行します（`solver = "milp"` ではロット整数が解に含まれるため、丸めは実質的に恒等です）。確定セル（`is_fixed` / フェンス内 / 確定購買）は、いずれの段階でも確定数量のまま保持します：
+連続LPの最適解 $x^*$ を実務の離散ロット制約に適合させるため、以下の5段階の決定論的ポスト処理を実行します（`solver = "milp"` ではロット整数が解に含まれるため、丸めは実質的に恒等です）。確定セル（`is_fixed` / フェンス内 / 確定購買）と、範囲の外やデプロイメントで固定した数量は、いずれの段階でもそのまま保持します：
 
 1. **ロットサイズ丸め (`round_lp_solution`)**:
-   - 各品目・拠点の最小ロット（MOQ: `min_production_qty`, `min_procurement_qty`, `min_shipping_qty`）および刻みロット（`production_lot_size`, `purchase_lot_size`, `shipping_lot_size`）に従い、連続解を切り上げ丸め（Ceiling）します。内点法解の数値誤差（約 $10^{-8}$）で余計に切り上がらないよう、$\lceil q - 10^{-6}\max(1,q)\rceil$ を用います（openSCM は単体法のため $10^{-9}$）。
+   - 各品目・拠点の最小ロット（MOQ: `min_production_qty`, `min_procurement_qty`, `min_shipping_qty`）および刻みロット（`production_lot_size`, `purchase_lot_size`, `shipping_lot_size`）に従い、連続解を切り上げ丸め（Ceiling）します。丸めの前に、$10^{-3}$ 以下の値は 0 とみなします（Clarabel は本来 0 の列に $10^{-4}$ 程度の値を残すことがあり、そのまま丸めると1単位・1ロットに化けるため。`legacy_openscm_parity` では $10^{-7}$）。切り上げは、内点法解の数値誤差で余計に切り上がらないよう $\lceil q - 10^{-6}\max(1,q)\rceil$ を用います（openSCM は単体法のため $10^{-9}$）。
+   - 輸送ロットは経路ごとの値を使います。動的調達の着地と、輸送ロットを持つクォータの着地では、経路別の輸送量をロットに切り下げてから、合計が LP の入荷量を満たすまで、LP の量に最も届いていない経路から切り上げます。
+   - `deployment_rule` で分け合う輸送（最小数量とロットのないもの）は、切り上げで増えた分を次の週から差し引きます。切り上げが積み重なって、拠点間の割合が崩れるのを防ぐためです。
+   - 切り上げた発注が `weekly_procurement_capacity` を超える場合は、能力に収まるロット数まで減らし、警告 `procurement_clipped_to_capacity` を返します（`legacy_openscm_parity` では減らしません）。
 2. **能力上限クリッピング (`clip_by_capacity`)**:
    - ロット切り上げによってライン能力または拠点能力を超過した場合、利益マージン（`price - cost`）が高い品目を優先して能力枠を割り当て、超過分をロット単位で切り詰めます。
 3. **PMU-9b 上流供給連動クリッピング (`clip_transport_to_supply`)**:
-   - 上流拠点での能力クリッピング等の結果、上流から出荷可能な実在庫よりも下流の計画補充量 $R$ が大きくなった場合、トポロジカル順序（上流 ➔ 下流）で実際に供給可能な数量以下に下流の入荷量をクリップします。まず下流の（確定でない）出荷をロット単位で削り、なお不足する場合は上流を消費する BOM 親の生産（確定でないセル）を削ります。それでも不足が残る場合は警告 `firm_draw_exceeds_supply` を返します。
+   - 上流拠点での能力クリッピング等の結果、上流から出荷可能な実在庫よりも下流の計画補充量 $R$ が大きくなった場合、トポロジカル順序（上流 ➔ 下流）で実際に供給可能な数量以下に下流の入荷量をクリップします。まず下流の（確定でない）出荷をロット単位で削り、なお不足する場合は上流を消費する BOM 親の生産（確定でないセル）を削ります。動的調達の着地と、輸送ロットを持つクォータの着地は、経路ごとの整数出荷量を持ち、調達元ごとに引当・クリップします（`legacy_openscm_parity` では単一調達で選ばれた経路だけを見ます）。それでも不足が残る場合は警告 `firm_draw_exceeds_supply` を返します。不足が上記の誤差閾値（既定 $10^{-3}$、互換モードでは $10^{-6}$）以下なら削りません。
 4. **L-10 過剰在庫クリッピング (`clip_excess_inventory`)**:
    - ロット丸め等の影響で期末在庫が安全在庫ターゲットの一定倍率（`excess_inventory_buffer_ratio`、デフォルト `1.2` 倍）を超える場合、欠品を起こさない範囲で生産ロットを1ロットずつ削減します（確定した生産セルは削りません）。
+5. **週別の上限への収め直し (`limit_clip.rs`)**:
+   - 5.3.1 の上限を超えた数量を、ロット単位で減らします。複数の数量で共有する上限では、切り上げで増えた量が大きいものから減らします。在庫の上限は、同じ週の入庫、次にその前の週の入庫の順に減らします。
+   - 減らしたことで供給元の在庫が増える、または下流の供給が足りなくなることがあるため、3 と合わせて、変化がなくなるまで繰り返します。数量は減る方向にしか動かないので、必ず終わります。
 
 ---
 
 ## 8. openSCM 同期で追加された目的関数項（2026-11 時点）
 
 - **供給単位コスト $v_p$**: 供給側から順に、製造（付加価値コスト＋子部品の $v$ の BOM 係数和）／拠点間補充（$\sum \text{mult}\cdot(c_{\text{route}}+v_{\text{src}})$）／購買の最小値。
-- **終端在庫評価**: 最終週の在庫係数を $c^I - \kappa v_p$ とする（`terminal_inventory_value_ratio` = $\kappa$、既定 0.95、[0, 0.99] にクランプ）。
+- **終端在庫評価**: 評価単価は $\kappa v_p$（`terminal_inventory_value_ratio` = $\kappa$、既定 0.95、[0, 0.99] にクランプ。利益最大化で `terminal_inventory_value` があればその値、上限 $0.99 v_p$）。評価するのは最終週の安全在庫目標 $\mathrm{SS}_{p,T}$ までで、列 $V_p\in[0,\mathrm{SS}_{p,T}]$、$V_p \le I_{p,T}$ に係数 $-\kappa v_p$ を付けます。$v_p$ は上流の輸送費を含むため、全量を評価すると計画末に在庫を下流へ押し込むほど得になってしまうからです。`legacy_openscm_parity: true` では openSCM どおり最終週の在庫係数を $c^I - \kappa v_p$ とします。
 - **安全在庫割れペナルティ**: $v_p>0$ のとき $\max(c^{SS},\ \min(k\,v_p,\ 0.5\,c^U))$（`ss_penalty_cost_ratio` = $k$、既定 1.0）。
 - **拠点の `allocation_priority`**（コスト最小化モードのみ）: 欠品コストを $1+0.05\cdot\max(0,\ \text{max\_prio}-\text{prio}+1)$ 倍する。
 - **輸送補充コスト**: 着地ごとの $\sum \text{mult}\cdot\text{route\_unit\_cost}$（正の単価、なければ `replenishment_cost`）。
@@ -175,14 +258,23 @@ Clarabel の主双対内点法により得られた双対変数（Dual Variables
 
 BOM 行 $e$（子 $c$ → 親 $q$、親の製造LT $\ell$）は、親の完成週 $t_q$ に対し、着手週 $s=\max(0,\ t_q-\ell)$ の週開始日 $w_s$ が $\text{valid\_from}_e \le w_s \le \text{valid\_to}_e$（空欄は無期限）のときだけ有効です。在庫収支の消費項 $-\text{qty}_e\,P_{q,t_q}$、需要伝播（親需要の子への引き当て）、供給単位コスト $v$ の BOM 係数和（$t_q=0$ で判定）、および後処理のクリップで同じ判定を使います。
 
+親の生産レートと歩留まりも、着手週に有効な行の値を使います。能力の消費と子部品の所要量に反映し、供給単位コストには固定値を使います。
+
+### 8.2.1 期間別のリードタイム（`lp_model/periods.rs`）
+
+`lead_time_periods` は、開始週（生産開始・出荷・発注の週）$s$ のリードタイム $\ell(s)$ を変えます。週 $t$ に着くのは $s+\ell(s)=t$ を満たす最も遅い $s$ の分です。該当する $s$ がない週は、新しい数量を 0 に固定します。`goods_receipt_days` と `goods_issue_days` は、$\lceil (\text{出庫日数}+\text{入庫日数})/7 \rceil$ 週として、輸送と調達のリードタイムに先に加えます。
+
 ### 8.3 MILP 定式化（`config.solver = "milp"`）
 
-連続LPの列・行に次を追加し、HiGHS の分枝限定法で解きます（`milp_time_limit_secs` で打ち切り、`milp_relative_gap` で相対ギャップを指定）。確定セルには変数を付けません。
+連続LPの列・行に次を追加し、HiGHS の分枝限定法で解きます（`milp_time_limit_secs` で打ち切り、`milp_relative_gap` で相対ギャップを指定）。確定セルには変数を付けません（固定の材料消費がある品目の $Y$ を除く）。
 
 - **ロット整数**: ロット $L>1$ のセルに整数 $Z_{p,t}\ge 0$ を追加し、$P_{p,t}=L\,Z_{p,t}$（出荷 $R$・調達 $E$ も同様）。
 - **最小バッチ・セットアップ**: 二値 $Y_{p,t}$ を追加し、$P\le M\,Y$、$P\ge \text{MOQ}\cdot Y$。`setup_cost` を目的関数の $Y$ 係数に加える。
 - **Big-M**: $M=\max\bigl(\min(U^{hor}_p,\ \bar P_{p,t},\ \text{cap}_{p,t}),\ \text{MOQ},\ L,\ 1\bigr)$。$U^{hor}_p$ は「外部需要＋目標在庫＋失効見込み」を BOM・輸送に沿って上流へ伝播した上限、$\text{cap}_{p,t}$ は主ライン（時間ベースなら $h\,r\,\eta$、数量ベースなら能力）または拠点能力（代替ラインのある品目は除く）。
-- **セットアップ時間**: `setup_time_hours` $\tau$ を、主ラインの能力行へ $Y$ の係数として加える（時間ベースなら $\tau$、数量ベースなら $\tau\cdot\text{cap}/\text{hours}$）。
+- **セットアップ時間**: `setup_time_hours` $\tau$ を、主ラインの能力行へ $Y$ の係数として加える（時間ベースなら $\tau$、数量ベースなら $\tau\cdot\text{cap}/\text{hours}$）。代替ラインのある品目では、$Y$ の代わりにラインごとの二値 $W$ を使う。主ラインは $P-\sum_e PA_e\le M\,W_0$、代替ライン $e$ は $PA_e\le M\,W_e$ とし、それぞれのラインの能力行に加える（`legacy_openscm_parity` では主ラインだけ）。
+- **固定の材料消費**: 子品目の在庫収支の行に $-\text{fixed\_quantity}\cdot Y$ を加える。この場合は $P\ge\max(\text{MOQ},1)\,Y$ とし、生産せずに材料だけを消費する解を防ぐ。
+- **発注の固定費**: $E\le M\,Y^E$ とし、`fixed_procurement_cost` を $Y^E$ の係数にする。
+- **対象週**: `discrete_weeks` より先の週には、対応する整数・二値の変数を付けない。
 - 双対値が得られないため、`bottlenecks` は満杯（活動量 $\ge$ 右辺 $-10^{-4}$）の行を限界値 1.0 で返す。
 
 ### 8.4 ソルバーバックエンド
@@ -193,4 +285,13 @@ BOM 行 $e$（子 $c$ → 親 $q$、親の製造LT $\ell$）は、親の完成�
 | `highs` | HiGHS 単体法 | 頂点解。openSCM と同じソルバーで、`tests/parity/` の7シナリオが全セル一致。双対値あり |
 | `milp` | HiGHS 分枝限定法 | ロット整数・セットアップ。双対値なし |
 
-`highs` / `milp` は `highs` cargo feature（既定で有効）が必要です。
+`highs` / `milp` は `highs` cargo feature（既定で有効）が必要です。`config.highs_threads` でスレッド数を指定できます（既定 1）。
+
+スレッド数の効果（リリースビルド、論理 12 CPU の PC、各1回）:
+
+| 問題 | 1 スレッド | 4 スレッド | 8 スレッド |
+| :--- | ---: | ---: | ---: |
+| LP（250品目×26週） | 805 ms | 690 ms | 727 ms |
+| MILP（9品目×5週、段取りあり） | 4.8 秒 | 4.7 秒 | － |
+
+LP の総コストは一致しました。MILP（9品目×5週）の総コストの差は、許容ギャップ 0.5% の範囲内でした。9品目×6週では、1 スレッドは 7.6 秒で解け、4 スレッドは 8 秒の制限時間に達して総コストが 2.7% 高い計画になりました。この規模では安定した効果がないため、既定は 1 のままです。

@@ -14,9 +14,46 @@
     "ss_penalty_cost_ratio": 1.0,
     "terminal_inventory_value_ratio": 0.95,
     "dynamic_sourcing": false,
+    "undefined_source_quota": "ignore",
+    "demand_priority": "cost",
+    "expired_stock": "dispose",
+    "plan_mode": "network",
+    "deployment_rule": "cost",
     "solver": "lp",
     "milp_time_limit_secs": 60.0,
-    "milp_relative_gap": 0.005
+    "milp_relative_gap": 0.005,
+    "legacy_openscm_parity": false,
+    "cost_weights": {
+      "production": 1.0,
+      "setup": 1.0,
+      "procurement": 1.0,
+      "transport": 1.0,
+      "holding": 1.0,
+      "shortage": 1.0,
+      "backlog": 1.0,
+      "safety_stock": 1.0
+    },
+    "constraints": {
+      "production_capacity": true,
+      "storage_capacity": true,
+      "procurement_capacity": true,
+      "capacity_overrides": true,
+      "lot_sizes": true,
+      "shelf_life": true,
+      "transport_capacity": true,
+      "quantity_limits": true,
+      "calendar": true,
+      "handling_capacity": true
+    },
+    "holding_cost_basis": "ending",
+    "safety_stock_basis": "quantity",
+    "discrete_weeks": {
+      "production_lots": null,
+      "setups": null,
+      "shipping": null,
+      "procurement": null
+    },
+    "highs_threads": 1
   },
   "facts": [
     {
@@ -41,7 +78,11 @@
       "location": "LOC_CODE",
       "line_id": "LINE_01",
       "max_capacity": 1000.0,
-      "available_hours_per_week": 120.0
+      "available_hours_per_week": 120.0,
+      "overtime_cost": null,
+      "max_overtime": null,
+      "min_usage": null,
+      "min_usage_penalty": null
     }
   ],
   "bom": [
@@ -50,6 +91,7 @@
       "parent_sku": "PARENT_SKU",
       "child_sku": "CHILD_SKU",
       "quantity": 1.0,
+      "fixed_quantity": null,
       "line_id": "LINE_01",
       "rate_per_hour": 10.0,
       "yield_rate": 1.0,
@@ -67,6 +109,7 @@
       "transport_cost_per_unit": 0.5,
       "min_shipping_qty": 10,
       "shipping_lot_size": 10,
+      "max_shipping_qty": null,
       "quota_pct": null
     }
   ],
@@ -79,22 +122,35 @@
       "safety_lt_weeks": 0,
       "min_production_qty": 0,
       "production_lot_size": 1,
+      "max_production_qty": null,
       "min_procurement_qty": 0,
       "purchase_lot_size": 1,
       "weekly_procurement_capacity": null,
       "procurement_lt_weeks": 0,
       "safety_stock_weeks": 1.0,
+      "safety_stock_qty": null,
+      "safety_stock_penalty": null,
+      "max_inventory_qty": null,
+      "excess_inventory_penalty": null,
       "excess_inventory_buffer_ratio": 1.2,
       "price": 100.0,
       "variable_selling_cost": 5.0,
       "variable_cost": 32.0,
       "terminal_inventory_value": 30.0,
+      "shortage_penalty": null,
       "cost": 40.0,
       "procurement_unit_cost": 25.0,
+      "fixed_procurement_cost": null,
       "variable_manufacturing_cost": null,
       "setup_cost": null,
       "setup_time_hours": null,
-      "min_remaining_shelf_life_weeks": null
+      "min_remaining_shelf_life_weeks": null,
+      "backlog_penalty_per_week": null,
+      "max_delay_weeks": null,
+      "goods_receipt_days": null,
+      "goods_issue_days": null,
+      "shelf_life_weeks": null,
+      "expired_stock_penalty": null
     }
   ],
   "locations": [
@@ -103,8 +159,12 @@
       "holding_cost": 1.0,
       "holding_cost_rate": null,
       "max_storage_capacity": 5000.0,
+      "storage_overflow_cost": null,
+      "max_storage_overflow": null,
       "allocation_priority": null,
-      "storage_capacity_uom": null
+      "storage_capacity_uom": null,
+      "inbound_handling_cost": null,
+      "outbound_handling_cost": null
     }
   ],
   "init_inventory": [
@@ -155,5 +215,117 @@
       "qty": 100.0,
       "expiry_week": "2026-03-02"
     }
-  ]
+  ],
+  "quantity_limits": [
+    {
+      "type": "production",
+      "location": "LOC_CODE",
+      "sku": "SKU_CODE",
+      "from_location": null,
+      "week_start": "2026-01-05",
+      "max_qty": 500.0,
+      "min_qty": null
+    }
+  ],
+  "transport_capacities": [
+    {
+      "from_location": "SRC_LOC",
+      "to_location": "DST_LOC",
+      "week_start": null,
+      "max_capacity": 20.0,
+      "uom": "PLT"
+    }
+  ],
+  "calendar_closures": [
+    {
+      "type": "shipping",
+      "location": "SRC_LOC",
+      "from_location": null,
+      "to_location": null,
+      "week_start": "2026-01-12"
+    }
+  ],
+  "demand_classes": [
+    {
+      "demand_class": "ORDER",
+      "above_qty": 0.0,
+      "priority": 1,
+      "shortage_penalty_factor": 2.0
+    }
+  ],
+  "demand_details": [
+    {
+      "location": "LOC_CODE",
+      "sku": "SKU_CODE",
+      "week_start": "2026-01-05",
+      "demand_class": "ORDER",
+      "qty": 0.0
+    }
+  ],
+  "plan_change_limits": [
+    {
+      "type": "production",
+      "location": "LOC_CODE",
+      "sku": "SKU_CODE",
+      "from_week": 1,
+      "to_week": 4,
+      "max_change_qty": 100.0,
+      "max_change_pct": null
+    }
+  ],
+  "handling_capacities": [
+    {
+      "location": "LOC_CODE",
+      "week_start": null,
+      "max_capacity": 2000.0,
+      "uom": null
+    }
+  ],
+  "transport_vehicles": [
+    {
+      "from_location": "SRC_LOC",
+      "to_location": "DST_LOC",
+      "vehicle_type": "10T",
+      "capacity": 16.0,
+      "uom": "PLT",
+      "fixed_cost": 500.0,
+      "max_vehicles": null
+    }
+  ],
+  "sourcing_quotas": [
+    {
+      "type": "transport",
+      "location": "DST_LOC",
+      "sku": "SKU_CODE",
+      "from_location": "SRC_LOC",
+      "share_pct": 100.0,
+      "valid_from": null,
+      "valid_to": null,
+      "over_penalty": null,
+      "under_penalty": null
+    }
+  ],
+  "lead_time_periods": [
+    {
+      "type": "transport",
+      "location": "DST_LOC",
+      "sku": "SKU_CODE",
+      "from_location": "SRC_LOC",
+      "valid_from": "2026-01-12",
+      "valid_to": "2026-01-19",
+      "lead_time_weeks": 2
+    }
+  ],
+  "cost_tiers": [
+    {
+      "type": "procurement",
+      "location": "LOC_CODE",
+      "sku": "SKU_CODE",
+      "from_location": null,
+      "above_qty": 200.0,
+      "unit_cost": 27.0
+    }
+  ],
+  "substitutions": [],
+  "planning_scope": null
 }

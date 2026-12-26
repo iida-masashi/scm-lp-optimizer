@@ -33,6 +33,10 @@ def parse_opt_bool(val: str | None) -> bool | None:
     return None
 
 
+def parse_opt_str(val: str | None) -> str | None:
+    return (val or "").strip() or None
+
+
 def read_csv_rows(path: Path) -> list[dict[str, str]]:
     if not path.exists():
         return []
@@ -77,6 +81,10 @@ def build_payload(csv_dir: Path) -> dict[str, Any]:
                 "line_id": r["line_id"].strip(),
                 "max_capacity": float(r["max_capacity"].strip()),
                 "available_hours_per_week": parse_opt_float(r.get("available_hours_per_week")),
+                "overtime_cost": parse_opt_float(r.get("overtime_cost")),
+                "max_overtime": parse_opt_float(r.get("max_overtime")),
+                "min_usage": parse_opt_float(r.get("min_usage")),
+                "min_usage_penalty": parse_opt_float(r.get("min_usage_penalty")),
             }
         )
 
@@ -89,6 +97,7 @@ def build_payload(csv_dir: Path) -> dict[str, Any]:
                 "parent_sku": r["parent_sku"].strip(),
                 "child_sku": r["child_sku"].strip(),
                 "quantity": float(r["quantity"].strip()),
+                "fixed_quantity": parse_opt_float(r.get("fixed_quantity")),
                 "line_id": line_id if line_id else None,
                 "rate_per_hour": parse_opt_float(r.get("rate_per_hour")),
                 "yield_rate": parse_opt_float(r.get("yield_rate")),
@@ -109,6 +118,7 @@ def build_payload(csv_dir: Path) -> dict[str, Any]:
                 "transport_cost_per_unit": parse_opt_float(r.get("transport_cost_per_unit")),
                 "min_shipping_qty": parse_opt_int(r.get("min_shipping_qty")),
                 "shipping_lot_size": parse_opt_int(r.get("shipping_lot_size")),
+                "max_shipping_qty": parse_opt_int(r.get("max_shipping_qty")),
                 "quota_pct": parse_opt_float(r.get("quota_pct")),
             }
         )
@@ -124,6 +134,11 @@ def build_payload(csv_dir: Path) -> dict[str, Any]:
                 "safety_lt_weeks": parse_opt_int(r.get("safety_lt_weeks")),
                 "min_production_qty": parse_opt_int(r.get("min_production_qty")),
                 "production_lot_size": parse_opt_int(r.get("production_lot_size")),
+                "max_production_qty": parse_opt_int(r.get("max_production_qty")),
+                "safety_stock_qty": parse_opt_float(r.get("safety_stock_qty")),
+                "safety_stock_penalty": parse_opt_float(r.get("safety_stock_penalty")),
+                "max_inventory_qty": parse_opt_float(r.get("max_inventory_qty")),
+                "excess_inventory_penalty": parse_opt_float(r.get("excess_inventory_penalty")),
                 "min_procurement_qty": parse_opt_int(r.get("min_procurement_qty")),
                 "purchase_lot_size": parse_opt_int(r.get("purchase_lot_size")),
                 "weekly_procurement_capacity": parse_opt_float(r.get("weekly_procurement_capacity")),
@@ -135,6 +150,7 @@ def build_payload(csv_dir: Path) -> dict[str, Any]:
                 "price": parse_opt_float(r.get("price")),
                 "cost": parse_opt_float(r.get("cost")),
                 "procurement_unit_cost": parse_opt_float(r.get("procurement_unit_cost")),
+                "fixed_procurement_cost": parse_opt_float(r.get("fixed_procurement_cost")),
                 "variable_manufacturing_cost": parse_opt_float(r.get("variable_manufacturing_cost")),
                 "setup_cost": parse_opt_float(r.get("setup_cost")),
                 "setup_time_hours": parse_opt_float(r.get("setup_time_hours")),
@@ -142,6 +158,13 @@ def build_payload(csv_dir: Path) -> dict[str, Any]:
                 "variable_selling_cost": parse_opt_float(r.get("variable_selling_cost")),
                 "variable_cost": parse_opt_float(r.get("variable_cost")),
                 "terminal_inventory_value": parse_opt_float(r.get("terminal_inventory_value")),
+                "shortage_penalty": parse_opt_float(r.get("shortage_penalty")),
+                "backlog_penalty_per_week": parse_opt_float(r.get("backlog_penalty_per_week")),
+                "max_delay_weeks": parse_opt_int(r.get("max_delay_weeks")),
+                "goods_receipt_days": parse_opt_float(r.get("goods_receipt_days")),
+                "goods_issue_days": parse_opt_float(r.get("goods_issue_days")),
+                "shelf_life_weeks": parse_opt_int(r.get("shelf_life_weeks")),
+                "expired_stock_penalty": parse_opt_float(r.get("expired_stock_penalty")),
             }
         )
 
@@ -153,8 +176,12 @@ def build_payload(csv_dir: Path) -> dict[str, Any]:
                 "holding_cost": parse_opt_float(r.get("holding_cost")),
                 "holding_cost_rate": parse_opt_float(r.get("holding_cost_rate")),
                 "max_storage_capacity": parse_opt_float(r.get("max_storage_capacity")),
+                "storage_overflow_cost": parse_opt_float(r.get("storage_overflow_cost")),
+                "max_storage_overflow": parse_opt_float(r.get("max_storage_overflow")),
                 "allocation_priority": parse_opt_int(r.get("allocation_priority")),
                 "storage_capacity_uom": (r.get("storage_capacity_uom") or "").strip() or None,
+                "inbound_handling_cost": parse_opt_float(r.get("inbound_handling_cost")),
+                "outbound_handling_cost": parse_opt_float(r.get("outbound_handling_cost")),
             }
         )
 
@@ -212,6 +239,144 @@ def build_payload(csv_dir: Path) -> dict[str, Any]:
         }
         for r in read_csv_rows(csv_dir / "init_lots.csv")
     ]
+    quantity_limits = [
+        {
+            "type": r["type"].strip(),
+            "location": r["location"].strip(),
+            "sku": r["sku"].strip(),
+            "from_location": parse_opt_str(r.get("from_location")),
+            "week_start": parse_opt_str(r.get("week_start")),
+            "max_qty": parse_opt_float(r.get("max_qty")),
+            "min_qty": parse_opt_float(r.get("min_qty")),
+        }
+        for r in read_csv_rows(csv_dir / "quantity_limits.csv")
+    ]
+    transport_capacities = [
+        {
+            "from_location": r["from_location"].strip(),
+            "to_location": r["to_location"].strip(),
+            "week_start": parse_opt_str(r.get("week_start")),
+            "max_capacity": float(r["max_capacity"].strip()),
+            "uom": parse_opt_str(r.get("uom")),
+        }
+        for r in read_csv_rows(csv_dir / "transport_capacities.csv")
+    ]
+    calendar_closures = [
+        {
+            "type": r["type"].strip(),
+            "location": parse_opt_str(r.get("location")),
+            "from_location": parse_opt_str(r.get("from_location")),
+            "to_location": parse_opt_str(r.get("to_location")),
+            "week_start": r["week_start"].strip(),
+        }
+        for r in read_csv_rows(csv_dir / "calendar_closures.csv")
+    ]
+    demand_classes = [
+        {
+            "demand_class": r["demand_class"].strip(),
+            "above_qty": parse_opt_float(r.get("above_qty")) or 0.0,
+            "priority": parse_opt_int(r.get("priority")),
+            "shortage_penalty_factor": parse_opt_float(r.get("shortage_penalty_factor")),
+        }
+        for r in read_csv_rows(csv_dir / "demand_classes.csv")
+    ]
+    demand_details = [
+        {
+            "location": r["location"].strip(),
+            "sku": r["sku"].strip(),
+            "week_start": r["week_start"].strip(),
+            "demand_class": r["demand_class"].strip(),
+            "qty": float(r["qty"].strip()),
+        }
+        for r in read_csv_rows(csv_dir / "demand_details.csv")
+    ]
+    plan_change_limits = [
+        {
+            "type": r["type"].strip(),
+            "location": parse_opt_str(r.get("location")),
+            "sku": parse_opt_str(r.get("sku")),
+            "from_week": parse_opt_int(r.get("from_week")),
+            "to_week": parse_opt_int(r.get("to_week")),
+            "max_change_qty": parse_opt_float(r.get("max_change_qty")),
+            "max_change_pct": parse_opt_float(r.get("max_change_pct")),
+        }
+        for r in read_csv_rows(csv_dir / "plan_change_limits.csv")
+    ]
+    handling_capacities = [
+        {
+            "location": r["location"].strip(),
+            "week_start": parse_opt_str(r.get("week_start")),
+            "max_capacity": float(r["max_capacity"].strip()),
+            "uom": parse_opt_str(r.get("uom")),
+        }
+        for r in read_csv_rows(csv_dir / "handling_capacities.csv")
+    ]
+    transport_vehicles = [
+        {
+            "from_location": r["from_location"].strip(),
+            "to_location": r["to_location"].strip(),
+            "vehicle_type": parse_opt_str(r.get("vehicle_type")),
+            "capacity": float(r["capacity"].strip()),
+            "uom": parse_opt_str(r.get("uom")),
+            "fixed_cost": parse_opt_float(r.get("fixed_cost")) or 0.0,
+            "max_vehicles": parse_opt_int(r.get("max_vehicles")),
+        }
+        for r in read_csv_rows(csv_dir / "transport_vehicles.csv")
+    ]
+    sourcing_quotas = [
+        {
+            "type": r["type"].strip(),
+            "location": r["location"].strip(),
+            "sku": r["sku"].strip(),
+            "from_location": parse_opt_str(r.get("from_location")),
+            "share_pct": float(r["share_pct"].strip()),
+            "valid_from": parse_opt_str(r.get("valid_from")),
+            "valid_to": parse_opt_str(r.get("valid_to")),
+            "over_penalty": parse_opt_float(r.get("over_penalty")),
+            "under_penalty": parse_opt_float(r.get("under_penalty")),
+        }
+        for r in read_csv_rows(csv_dir / "sourcing_quotas.csv")
+    ]
+    lead_time_periods = [
+        {
+            "type": r["type"].strip(),
+            "location": r["location"].strip(),
+            "sku": r["sku"].strip(),
+            "from_location": parse_opt_str(r.get("from_location")),
+            "valid_from": parse_opt_str(r.get("valid_from")),
+            "valid_to": parse_opt_str(r.get("valid_to")),
+            "lead_time_weeks": int(r["lead_time_weeks"].strip()),
+        }
+        for r in read_csv_rows(csv_dir / "lead_time_periods.csv")
+    ]
+    cost_tiers = [
+        {
+            "type": r["type"].strip(),
+            "location": r["location"].strip(),
+            "sku": r["sku"].strip(),
+            "from_location": parse_opt_str(r.get("from_location")),
+            "above_qty": float(r["above_qty"].strip()),
+            "unit_cost": float(r["unit_cost"].strip()),
+        }
+        for r in read_csv_rows(csv_dir / "cost_tiers.csv")
+    ]
+    substitutions = [
+        {
+            "location": parse_opt_str(r.get("location")),
+            "from_sku": r["from_sku"].strip(),
+            "to_sku": r["to_sku"].strip(),
+            "valid_from": r["valid_from"].strip(),
+            "ratio": parse_opt_float(r.get("ratio")),
+            "use_up": parse_opt_bool(r.get("use_up")),
+            "use_up_until": parse_opt_str(r.get("use_up_until")),
+            "both_directions": parse_opt_bool(r.get("both_directions")),
+        }
+        for r in read_csv_rows(csv_dir / "substitutions.csv")
+    ]
+    scope_path = csv_dir / "planning_scope.json"
+    planning_scope = (
+        json.loads(scope_path.read_text(encoding="utf-8")) if scope_path.exists() else None
+    )
 
     return {
         "config": config,
@@ -228,6 +393,19 @@ def build_payload(csv_dir: Path) -> dict[str, Any]:
         "line_eligibility": line_eligibility,
         "uom_factors": uom_factors,
         "init_lots": init_lots,
+        "quantity_limits": quantity_limits,
+        "transport_capacities": transport_capacities,
+        "calendar_closures": calendar_closures,
+        "demand_classes": demand_classes,
+        "demand_details": demand_details,
+        "plan_change_limits": plan_change_limits,
+        "handling_capacities": handling_capacities,
+        "transport_vehicles": transport_vehicles,
+        "sourcing_quotas": sourcing_quotas,
+        "lead_time_periods": lead_time_periods,
+        "cost_tiers": cost_tiers,
+        "substitutions": substitutions,
+        "planning_scope": planning_scope,
     }
 
 

@@ -7,15 +7,27 @@ use crate::graph::{
     propagate_downstream_demand, BomWindows,
 };
 use crate::lookups::{
-    apply_profit_masters, build_capacity_calendar, build_master_lookups, MasterLookups,
+    apply_profit_masters, apply_shortage_penalties, build_capacity_calendar, build_master_lookups,
+    drop_disabled_constraints, MasterLookups,
 };
 use crate::schema::{
     FactRow, ModelWarning, OptimizeRequestPayload, OptimizerError, SolverConfig,
 };
 
 use super::cost::{bom_factor, compute_value_added_costs};
+use super::limits::{self, Limits};
+use super::discrete::{self, DiscreteWeeks};
+use super::demand;
+use super::freeze;
+use super::logistics;
+use super::periods;
+use super::soft::{self, SoftLimits};
+use super::shelf_life;
+use super::sourcing;
+use super::substitution;
+use super::tiers;
 use super::{
-    cell_protected, compute_projected_lot_expiries, route_unit_cost, AltLineEdge, LpModel,
+    compute_projected_lot_expiries, route_unit_cost, AltLineEdge, EdgeRoute, LpModel,
     PairNode,
 };
 
@@ -25,6 +37,10 @@ struct TransportGraph {
     dynamic_edges: Vec<(usize, usize, i64, f64)>,
     replen_cost_by_dst: HashMap<usize, f64>,
     has_quota_split: bool,
+    edge_routes: Vec<EdgeRoute>,
+    quota_dsts: HashSet<usize>,
+    /// Lots of the chosen route per single-source destination.
+    chosen_lots: HashMap<(String, String), (i64, i64)>,
 }
 
 struct FirmAndProtected {
@@ -39,6 +55,18 @@ struct FirmAndProtected {
 /// Build the backend-agnostic LP model (`solver_lp_model._build_lp_model`).
 /// Returns `Ok(None)` when `facts` is empty or has no pairs.
 pub fn build_lp_model(req: &OptimizeRequestPayload) -> Result<Option<LpModel>, OptimizerError> {
+    validate_costs(req)?;
+    limits::validate(req)?;
+    soft::validate(req)?;
+    discrete::validate(req)?;
+    demand::validate(req)?;
+    logistics::validate(req)?;
+    sourcing::validate(req)?;
+    periods::validate(req)?;
+    tiers::validate(req)?;
+    shelf_life::validate(req)?;
+    substitution::validate(req)?;
+    freeze::validate(req)?;
     if req.facts.is_empty() {
         return Ok(None);
     }
@@ -54,8 +82,14 @@ pub fn build_lp_model(req: &OptimizeRequestPayload) -> Result<Option<LpModel>, O
         &req.uom_factors,
     );
     if req.config.profit_maximization {
+        // A penalty is not money, so it would distort the profit objective.
+        lookups.shortage_penalty_map.clear();
         apply_profit_masters(&mut lookups);
+    } else {
+        apply_shortage_penalties(&mut lookups);
     }
+    let on = req.config.constraints;
+    drop_disabled_constraints(&mut lookups, &on);
     apply_init_lot_fallback(&mut lookups, &req.init_lots);
 
     let (facts_pairs, weeks) = collect_pairs_and_weeks(&req.facts);
@@ -70,13 +104,26 @@ pub fn build_lp_model(req: &OptimizeRequestPayload) -> Result<Option<LpModel>, O
         return Ok(None);
     }
 
-    let (bom_consumers, bom_win_map) = build_bom_adjacency(&lookups, &pair_idx_map);
-    let tr = build_transport_graph(&lookups, &pair_idx_map, &req.config);
+    let (bom_consumers, bom_win_map, mut bom_fixed) = build_bom_adjacency(&lookups, &pair_idx_map);
+    if !discrete::is_milp(req) {
+        bom_fixed.clear();
+    }
+    let tr = build_transport_graph(&lookups, &pair_idx_map, &req.config, &sourcing::soft_destinations(req));
+    if !req.config.legacy_openscm_parity {
+        lookups.shipping_lot_map = tr.chosen_lots;
+    }
     let (supply_p_lt, supply_r_lt) =
         compute_supply_lead_times(&all_pairs, &lookups, &tr.consumers);
 
-    let (facts_lookup, demand, mut demand_for_target) =
-        build_demand_matrices(&req.facts, &all_pairs, &weeks);
+    let facts = facts_by_cell(&req.facts, &pair_idx_map, n, &weeks);
+    let demand: Vec<Vec<f64>> =
+        facts.chunks(t_len).map(|row| row.iter().map(|f| f.as_ref().map_or(0.0, |f| f.sales_qty)).collect()).collect();
+    let mut demand_for_target = demand.clone();
+    let substitution = substitution::resolve(req, &weeks, &pair_idx_map)?;
+    // What the opening lots serve: an old item keeps its demand while it is used up.
+    let mut demand_for_lots = demand_for_target.clone();
+    substitution.move_demand(&mut demand_for_lots, true);
+    substitution.move_demand(&mut demand_for_target, false);
 
     let bom_windows = BomWindows {
         windows: bom_win_map,
@@ -90,12 +137,17 @@ pub fn build_lp_model(req: &OptimizeRequestPayload) -> Result<Option<LpModel>, O
         t_len,
         &bom_windows,
     );
+    if substitution.edges.is_empty() {
+        demand_for_lots.clone_from(&demand_for_target);
+    } else {
+        propagate_downstream_demand(&mut demand_for_lots, &bom_consumers, &tr.consumers, n, t_len, &bom_windows);
+    }
 
     let target_inv = build_target_inventory(
         &all_pairs,
-        &weeks,
+        t_len,
         &lookups,
-        &facts_lookup,
+        &facts,
         &demand_for_target,
         req.config.terminal_lookback_weeks,
     );
@@ -104,19 +156,18 @@ pub fn build_lp_model(req: &OptimizeRequestPayload) -> Result<Option<LpModel>, O
         &lookups.line_capacity,
         &lookups.location_capacity,
         &lookups.line_hours,
-        &req.capacity_overrides,
+        if on.capacity_overrides { &req.capacity_overrides } else { &[] },
         &weeks,
     );
     let value_added_map = compute_value_added_costs(&lookups);
     let projected_expiries = build_projected_expiries(
-        &req.init_lots,
+        if on.shelf_life { &req.init_lots } else { &[] },
         &weeks,
         &pair_idx_map,
         &lookups,
-        &demand_for_target,
+        &demand_for_lots,
         n,
     );
-    let firm = build_firm_and_protected(&all_pairs, &weeks, &lookups, &facts_lookup);
     let alt_line_edges = build_alt_line_edges(&all_pairs, &lookups, &req.config);
 
     let backorder_sku_set: HashSet<&str> =
@@ -128,24 +179,52 @@ pub fn build_lp_model(req: &OptimizeRequestPayload) -> Result<Option<LpModel>, O
         .map(|(p, _)| p)
         .collect();
 
-    Ok(Some(LpModel {
+    let fixed_order_cost = req
+        .item_locations
+        .iter()
+        .filter_map(|r| {
+            let p = pair_idx_map.get(&(r.location.clone(), r.sku.clone()))?;
+            r.fixed_procurement_cost.filter(|&c| c > 0.0).map(|c| (*p, c))
+        })
+        .collect();
+
+    let mut model = LpModel {
         lookups,
         all_pairs,
         pair_idx_map,
         n,
         t_len,
         weeks,
-        facts_lookup,
+        facts,
         demand,
         target_inv,
         receipts: receipts_opt,
         calendar,
+        production_capacity_on: on.production_capacity,
         backorder_pairs,
+        limits: Limits::default(),
+        soft: SoftLimits::default(),
+        demand_model: Default::default(),
+        handling: Vec::new(),
+        vehicles: Vec::new(),
+        quotas: Vec::new(),
+        cost_tiers: Vec::new(),
+        shelf_life: Default::default(),
+        substitution,
+        freeze: Default::default(),
+        lead_times: Default::default(),
+        weekly_rates: HashMap::new(),
         bom_consumers,
+        bom_fixed,
+        fixed_order_cost,
+        discrete: DiscreteWeeks::from_request(req),
         bom_windows,
         transport_consumers: tr.consumers,
+        edge_index: super::EdgeIndex::new(n, &tr.edges, &tr.edge_routes),
         transport_edges: tr.edges,
+        edge_routes: tr.edge_routes,
         has_quota_split: tr.has_quota_split,
+        quota_dsts: tr.quota_dsts,
         supply_p_lt,
         supply_r_lt,
         replen_cost_by_dst: tr.replen_cost_by_dst,
@@ -154,15 +233,52 @@ pub fn build_lp_model(req: &OptimizeRequestPayload) -> Result<Option<LpModel>, O
         projected_expiries,
         alt_line_edges,
         dynamic_transport_edges: tr.dynamic_edges,
-        firm_purchase: firm.firm_purchase,
-        firm_purchase_rhs: firm.firm_purchase_rhs,
-        protected_p: firm.protected_p,
-        protected_r: firm.protected_r,
-        protected_e: firm.protected_e,
-        has_firm_cells: firm.has_firm_cells,
+        firm_purchase: HashMap::new(),
+        firm_purchase_rhs: HashMap::new(),
+        protected_p: HashSet::new(),
+        protected_r: HashSet::new(),
+        protected_e: HashSet::new(),
+        has_firm_cells: false,
         relax_firm: false,
+        zero_tol: if req.config.legacy_openscm_parity { super::ZERO_TOL } else { super::PLAN_ZERO_TOL },
+        legacy: req.config.legacy_openscm_parity,
         warnings,
-    }))
+    };
+    periods::apply(&mut model, req);
+    freeze::apply(&mut model, req);
+    let firm = build_firm_and_protected(&model);
+    model.firm_purchase = firm.firm_purchase;
+    model.firm_purchase_rhs = firm.firm_purchase_rhs;
+    model.protected_p = firm.protected_p;
+    model.protected_r = firm.protected_r;
+    model.protected_e = firm.protected_e;
+    model.has_firm_cells = firm.has_firm_cells;
+    freeze::set_need(&mut model);
+    logistics::apply(&mut model, req);
+    limits::apply(&mut model, req)?;
+    soft::apply(&mut model, req);
+    demand::apply(&mut model, req);
+    sourcing::apply(&mut model, req);
+    tiers::apply(&mut model, req);
+    shelf_life::apply(&mut model, req);
+    substitution::apply(&mut model);
+    model.warnings.extend(discrete::warnings(req));
+    Ok(Some(model))
+}
+
+/// Negative weights or penalties would reward what they are meant to discourage.
+fn validate_costs(req: &OptimizeRequestPayload) -> Result<(), OptimizerError> {
+    let ok = |v: f64| v.is_finite() && v >= 0.0;
+    if !req.config.cost_weights.values().into_iter().all(ok) {
+        return Err(OptimizerError::InvalidInput("config.cost_weights には 0 以上の値を指定してください。".to_string()));
+    }
+    match req.item_locations.iter().find(|r| !r.shortage_penalty.map_or(true, ok)) {
+        Some(r) => Err(OptimizerError::InvalidInput(format!(
+            "item_locations.shortage_penalty には 0 以上の値を指定してください（{}/{}）。",
+            r.location, r.sku
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Opening inventory defaults to the sum of initial lots when no `init_inventory` row exists.
@@ -274,9 +390,11 @@ fn build_bom_adjacency(
 ) -> (
     HashMap<usize, Vec<(usize, f64, i64)>>,
     HashMap<usize, Vec<(Option<String>, Option<String>)>>,
+    HashMap<usize, Vec<f64>>,
 ) {
     let mut bom_consumers: HashMap<usize, Vec<(usize, f64, i64)>> = HashMap::new();
     let mut bom_win_map: HashMap<usize, Vec<(Option<String>, Option<String>)>> = HashMap::new();
+    let mut bom_fixed: HashMap<usize, Vec<f64>> = HashMap::new();
     for r in &lookups.bom_list {
         let src = (r.source_location.clone(), r.child_sku.clone());
         let parent = (r.target_location.clone(), r.parent_sku.clone());
@@ -293,15 +411,18 @@ fn build_bom_adjacency(
                 .entry(src_p)
                 .or_default()
                 .push((r.valid_from.clone(), r.valid_to.clone()));
+            bom_fixed.entry(src_p).or_default().push(r.fixed_quantity);
         }
     }
-    (bom_consumers, bom_win_map)
+    bom_fixed.retain(|_, v| v.iter().any(|&q| q > 0.0));
+    (bom_consumers, bom_win_map, bom_fixed)
 }
 
 fn build_transport_graph(
     lookups: &MasterLookups,
     pair_idx_map: &HashMap<(String, String), usize>,
     cfg: &SolverConfig,
+    soft_quota: &HashSet<(String, String)>,
 ) -> TransportGraph {
     let mut quota_groups: HashMap<(String, String), Vec<(usize, Option<f64>)>> = HashMap::new();
     for (r_idx, r) in lookups.transport_list.iter().enumerate() {
@@ -315,16 +436,24 @@ fn build_transport_graph(
     let mut route_multiplier: Vec<f64> = vec![1.0; lookups.transport_list.len()];
     let mut has_quota_split = false;
     let mut dynamic_dsts: HashSet<(String, String)> = HashSet::new();
+    let mut quota_dsts: HashSet<usize> = HashSet::new();
+    let mut chosen_lots: HashMap<(String, String), (i64, i64)> = HashMap::new();
+    let route_lots = |r_idx: usize| {
+        let r = &lookups.transport_list[r_idx];
+        (r.min_shipping_qty.unwrap_or(0).max(0), r.shipping_lot_size.unwrap_or(1).max(1))
+    };
     for (dst_key, entries) in &quota_groups {
-        if entries.len() >= 2 && entries.iter().all(|(_, p)| p.is_some()) {
+        let soft = soft_quota.contains(dst_key);
+        if !soft && entries.len() >= 2 && entries.iter().all(|(_, p)| p.is_some()) {
             let total: f64 = entries.iter().filter_map(|(_, p)| *p).sum();
             let denom = if total > 0.0 { total } else { 1.0 };
             for &(r_idx, p_opt) in entries {
                 route_multiplier[r_idx] = p_opt.unwrap_or(0.0) / denom;
             }
             has_quota_split = true;
+            quota_dsts.extend(pair_idx_map.get(dst_key));
         } else {
-            if cfg.dynamic_sourcing && entries.len() >= 2 {
+            if (cfg.dynamic_sourcing || soft) && entries.len() >= 2 {
                 dynamic_dsts.insert(dst_key.clone());
             }
             // Winner by (transport_lt, transport_cost_per_unit) ascending; tie-broken by first index
@@ -347,6 +476,7 @@ fn build_transport_graph(
                 })
                 .map(|&(idx, _)| idx)
                 .unwrap();
+            chosen_lots.insert(dst_key.clone(), route_lots(winner_idx));
             for &(r_idx, _) in entries {
                 route_multiplier[r_idx] = if r_idx == winner_idx { 1.0 } else { 0.0 };
             }
@@ -355,6 +485,7 @@ fn build_transport_graph(
 
     let mut consumers: HashMap<usize, Vec<(usize, i64, f64)>> = HashMap::new();
     let mut edges: Vec<(usize, usize, i64, f64)> = Vec::new();
+    let mut edge_routes: Vec<EdgeRoute> = Vec::new();
     let mut replen_cost_by_dst: HashMap<usize, f64> = HashMap::new();
     let mut dynamic_edges: Vec<(usize, usize, i64, f64)> = Vec::new();
     for (r_idx, r) in lookups.transport_list.iter().enumerate() {
@@ -368,15 +499,15 @@ fn build_transport_graph(
                 *replen_cost_by_dst.entry(dst_p).or_insert(0.0) += mult * cost;
             }
             let is_dynamic = dynamic_dsts.contains(&dst);
-            if is_dynamic {
+            if is_dynamic || mult > 0.0 {
                 edges.push((src_p, dst_p, trans_lt, cost));
+                edge_routes.push(EdgeRoute { route: r_idx, mult, lots: route_lots(r_idx) });
+            }
+            if is_dynamic {
                 dynamic_edges.push((src_p, dst_p, trans_lt, cost));
             }
             if mult <= 0.0 {
                 continue;
-            }
-            if !is_dynamic {
-                edges.push((src_p, dst_p, trans_lt, cost));
             }
             consumers
                 .entry(src_p)
@@ -391,6 +522,9 @@ fn build_transport_graph(
         dynamic_edges,
         replen_cost_by_dst,
         has_quota_split,
+        edge_routes,
+        quota_dsts,
+        chosen_lots,
     }
 }
 
@@ -423,50 +557,33 @@ fn compute_supply_lead_times(
     (supply_p_lt, supply_r_lt)
 }
 
-fn build_demand_matrices(
+/// The facts row of pair `p` in week `t` at `p * t_len + t`; the last one wins.
+fn facts_by_cell(
     facts: &[FactRow],
-    all_pairs: &[PairNode],
+    pair_idx_map: &HashMap<(String, String), usize>,
+    n: usize,
     weeks: &[String],
-) -> (
-    HashMap<(String, String, String), FactRow>,
-    Vec<Vec<f64>>,
-    Vec<Vec<f64>>,
-) {
-    let n = all_pairs.len();
-    let t_len = weeks.len();
-    let mut demand = vec![vec![0.0; t_len]; n];
-    let mut demand_for_target = vec![vec![0.0; t_len]; n];
-    let mut facts_lookup: HashMap<(String, String, String), FactRow> =
-        HashMap::with_capacity(facts.len());
+) -> Vec<Option<FactRow>> {
+    let week_idx: HashMap<&str, usize> = weeks.iter().enumerate().map(|(t, w)| (w.as_str(), t)).collect();
+    let mut out = vec![None; n * weeks.len()];
     for f in facts {
-        facts_lookup.insert(
-            (f.location.clone(), f.sku.clone(), f.week_start.clone()),
-            f.clone(),
-        );
-    }
-    for (p, pair) in all_pairs.iter().enumerate() {
-        for (t, w) in weeks.iter().enumerate() {
-            if let Some(row) =
-                facts_lookup.get(&(pair.location.clone(), pair.sku.clone(), w.clone()))
-            {
-                demand[p][t] = row.sales_qty;
-                demand_for_target[p][t] = row.sales_qty;
-            }
+        let pair = pair_idx_map.get(&(f.location.clone(), f.sku.clone()));
+        if let (Some(p), Some(t)) = (pair, week_idx.get(f.week_start.as_str())) {
+            out[p * weeks.len() + t] = Some(f.clone());
         }
     }
-    (facts_lookup, demand, demand_for_target)
+    out
 }
 
 fn build_target_inventory(
     all_pairs: &[PairNode],
-    weeks: &[String],
+    t_len: usize,
     lookups: &MasterLookups,
-    facts_lookup: &HashMap<(String, String, String), FactRow>,
+    facts: &[Option<FactRow>],
     demand_for_target: &[Vec<f64>],
     terminal_lookback_weeks: Option<usize>,
 ) -> Vec<Vec<f64>> {
     let n = all_pairs.len();
-    let t_len = weeks.len();
     let mut target_inv = vec![vec![0.0; t_len]; n];
     for (p, pair) in all_pairs.iter().enumerate() {
         let key = (pair.location.clone(), pair.sku.clone());
@@ -474,13 +591,7 @@ fn build_target_inventory(
             .ss_weeks_map
             .get(&key)
             .copied()
-            .or_else(|| {
-                weeks.first().and_then(|w0| {
-                    facts_lookup
-                        .get(&(pair.location.clone(), pair.sku.clone(), w0.clone()))
-                        .and_then(|f| f.safety_stock_weeks)
-                })
-            })
+            .or_else(|| facts[p * t_len].as_ref().and_then(|f| f.safety_stock_weeks))
             .unwrap_or(0.0);
         if ss_weeks > 0.0 {
             target_inv[p] = compute_safety_stock_target(
@@ -578,20 +689,13 @@ fn build_projected_expiries(
     projected_expiries
 }
 
-fn build_firm_and_protected(
-    all_pairs: &[PairNode],
-    weeks: &[String],
-    lookups: &MasterLookups,
-    facts_lookup: &HashMap<(String, String, String), FactRow>,
-) -> FirmAndProtected {
-    let t_len = weeks.len();
+fn build_firm_and_protected(model: &LpModel) -> FirmAndProtected {
+    let (all_pairs, t_len) = (&model.all_pairs, model.t_len);
     let mut firm_purchase: HashMap<(usize, usize), f64> = HashMap::new();
     for (p, pair) in all_pairs.iter().enumerate() {
-        let key = (pair.location.clone(), pair.sku.clone());
-        let e_lt = lookups.procurement_lt_map.get(&key).copied().unwrap_or(0);
         for t in 0..t_len {
-            let row = facts_lookup.get(&(key.0.clone(), key.1.clone(), weeks[t].clone()));
-            if !cell_protected(row, t, true) {
+            let row = model.fact(p, t);
+            if !model.is_protected(p, t, true) {
                 continue;
             }
             let r_qty = row.map(|r| r.replenishment_qty as f64).unwrap_or(0.0);
@@ -599,17 +703,10 @@ fn build_firm_and_protected(
                 0.0
             } else if !pair.can_replenish {
                 r_qty
+            } else if let Some(te) = model.order_week(p, t) {
+                r_qty.min(model.fact(p, te).and_then(|r| r.order_release_qty).unwrap_or(0) as f64)
             } else {
-                let te = t as i64 - e_lt;
-                if te >= 0 {
-                    let rel = facts_lookup
-                        .get(&(key.0.clone(), key.1.clone(), weeks[te as usize].clone()))
-                        .and_then(|r| r.order_release_qty)
-                        .unwrap_or(0) as f64;
-                    r_qty.min(rel)
-                } else {
-                    0.0
-                }
+                0.0
             };
             firm_purchase.insert((p, t), a);
         }
@@ -620,26 +717,22 @@ fn build_firm_and_protected(
     let mut protected_r: HashSet<(usize, usize)> = HashSet::new();
     let mut protected_e: HashSet<(usize, usize)> = HashSet::new();
     for (&(p, t), &a) in &firm_purchase {
-        let key = (all_pairs[p].location.clone(), all_pairs[p].sku.clone());
-        let e_lt = lookups.procurement_lt_map.get(&key).copied().unwrap_or(0);
-        let te = t as i64 - e_lt;
-        if te < 0 {
-            firm_purchase_rhs.insert((p, t), a);
-        } else {
-            protected_e.insert((p, te as usize));
+        match model.order_week(p, t) {
+            None => drop(firm_purchase_rhs.insert((p, t), a)),
+            Some(te) => drop(protected_e.insert((p, te))),
         }
     }
     for (p, pair) in all_pairs.iter().enumerate() {
         for t in 0..t_len {
-            let row = facts_lookup.get(&(pair.location.clone(), pair.sku.clone(), weeks[t].clone()));
-            if pair.can_produce && cell_protected(row, t, false) {
+            if pair.can_produce && model.is_protected(p, t, false) {
                 protected_p.insert((p, t));
             }
-            if pair.can_replenish && cell_protected(row, t, true) {
+            if pair.can_replenish && model.is_protected(p, t, true) {
                 protected_r.insert((p, t));
             }
         }
     }
+    protected_e.extend(model.freeze.orders.keys());
     let has_firm_cells =
         !(protected_p.is_empty() && protected_r.is_empty() && protected_e.is_empty());
 

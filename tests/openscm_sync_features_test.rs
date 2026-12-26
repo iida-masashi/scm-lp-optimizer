@@ -39,6 +39,7 @@ fn line(loc: &str, id: &str, cap: f64) -> ProductionLineRow {
         line_id: id.to_string(),
         max_capacity: cap,
         available_hours_per_week: None,
+        ..Default::default()
     }
 }
 
@@ -54,6 +55,7 @@ fn bom(loc: &str, parent: &str, child: &str, qty: f64, line_id: &str) -> BomRow 
         scrap_rate: None,
         valid_from: None,
         valid_to: None,
+        ..Default::default()
     }
 }
 
@@ -149,6 +151,7 @@ fn storage_capacity_uses_uom_coefficient() {
         max_storage_capacity: Some(10.0),
         allocation_priority: None,
         storage_capacity_uom: Some("case".to_string()),
+        ..Default::default()
     }];
     req.uom_factors = vec![UomFactorRow {
         sku: "FG".to_string(),
@@ -183,6 +186,7 @@ fn ghost_supplier_pair_is_added_without_supply_variables() {
         scrap_rate: None,
         valid_from: None,
         valid_to: None,
+        ..Default::default()
     }];
     req.transport_routes = vec![TransportRouteRow {
         from_location: "SUPPLIER".to_string(),
@@ -192,6 +196,7 @@ fn ghost_supplier_pair_is_added_without_supply_variables() {
         transport_cost_per_unit: Some(1.0),
         min_shipping_qty: None,
         shipping_lot_size: None,
+        max_shipping_qty: None,
         quota_pct: None,
     }];
     req.init_inventory.push(InitInventoryRow {
@@ -252,6 +257,7 @@ fn dynamic_sourcing_keeps_all_routes_as_edges() {
         transport_cost_per_unit: Some(cost),
         min_shipping_qty: None,
         shipping_lot_size: None,
+        max_shipping_qty: None,
         quota_pct: None,
     };
     req.transport_routes = vec![route("PLANT", 0, 1.0), route("PLANT2", 1, 2.0)];
@@ -275,6 +281,7 @@ fn route(from: &str, to: &str, lt: i64, cost: f64) -> TransportRouteRow {
         transport_cost_per_unit: Some(cost),
         min_shipping_qty: None,
         shipping_lot_size: None,
+        max_shipping_qty: None,
         quota_pct: None,
     }
 }
@@ -340,6 +347,7 @@ fn dynamic_sourcing_uses_second_plant_end_to_end() {
             max_storage_capacity: None,
             allocation_priority: None,
             storage_capacity_uom: None,
+            ..Default::default()
         })
         .collect();
 
