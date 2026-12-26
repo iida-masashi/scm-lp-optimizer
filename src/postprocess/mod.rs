@@ -5,6 +5,7 @@
 mod capacity_clip;
 mod excess_clip;
 mod lanes;
+mod makers;
 mod limit_clip;
 mod rounding;
 mod runs;
@@ -22,6 +23,7 @@ mod substitution;
 
 pub use lanes::Lanes;
 pub(crate) use lanes::split_by_weight;
+pub(crate) use makers::made;
 pub use rounding::round_lp_solution;
 pub use runs::Runs;
 pub use transport_clip::clip_transport_to_supply;

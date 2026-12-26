@@ -106,8 +106,40 @@ def build_payload(csv_dir: Path) -> dict[str, Any]:
                 "scrap_rate": parse_opt_float(r.get("scrap_rate")),
                 "valid_from": (r.get("valid_from") or "").strip() or None,
                 "valid_to": (r.get("valid_to") or "").strip() or None,
+                "recipe_id": parse_opt_str(r.get("recipe_id")),
             }
         )
+
+    recipes = [
+        {
+            "location": r["location"].strip(),
+            "sku": r["sku"].strip(),
+            "recipe_id": r["recipe_id"].strip(),
+            "line_id": parse_opt_str(r.get("line_id")),
+            "rate_per_hour": parse_opt_float(r.get("rate_per_hour")),
+            "yield_rate": parse_opt_float(r.get("yield_rate")),
+            "variable_manufacturing_cost": parse_opt_float(r.get("variable_manufacturing_cost")),
+            "setup_cost": parse_opt_float(r.get("setup_cost")),
+            "setup_time_hours": parse_opt_float(r.get("setup_time_hours")),
+            "min_production_qty": parse_opt_int(r.get("min_production_qty")),
+            "production_lot_size": parse_opt_int(r.get("production_lot_size")),
+            "max_production_qty": parse_opt_int(r.get("max_production_qty")),
+            "valid_from": parse_opt_str(r.get("valid_from")),
+            "valid_to": parse_opt_str(r.get("valid_to")),
+            "usage": parse_opt_str(r.get("usage")),
+        }
+        for r in read_csv_rows(csv_dir / "recipes.csv")
+    ]
+    firm_recipe_production = [
+        {
+            "location": r["location"].strip(),
+            "sku": r["sku"].strip(),
+            "recipe_id": r["recipe_id"].strip(),
+            "week_start": r["week_start"].strip(),
+            "qty": parse_opt_int(r["qty"]) or 0,
+        }
+        for r in read_csv_rows(csv_dir / "firm_recipe_production.csv")
+    ]
 
     transport_routes = []
     for r in read_csv_rows(csv_dir / "transport_routes.csv"):
@@ -403,6 +435,8 @@ def build_payload(csv_dir: Path) -> dict[str, Any]:
         "backorder_skus": [],
         "capacity_overrides": capacity_overrides,
         "line_eligibility": line_eligibility,
+        "recipes": recipes,
+        "firm_recipe_production": firm_recipe_production,
         "uom_factors": uom_factors,
         "init_lots": init_lots,
         "quantity_limits": quantity_limits,

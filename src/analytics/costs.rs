@@ -120,6 +120,10 @@ fn solution_costs(model: &LpModel, cfg: &SolverConfig, k: &ObjectiveCoeffs, lp: 
             b.alternate_line += k.weights.production * alt_line_extra_cost(model, cfg, edge) * used;
         }
     }
+    for m in model.n..model.maker_count() {
+        let used: f64 = (0..t_len).map(|t| x[model.recipe_col(m, t)]).sum();
+        b.production += k.weights.production * model.recipe_extra(m) * used;
+    }
     if let Some(base) = lp.stability_base {
         b.plan_stability_penalty = cfg.plan_stability_lambda * x[base..base + 2 * model.n * t_len].iter().sum::<f64>();
     }
@@ -203,8 +207,12 @@ impl PlanCosts<'_> {
             b.shelf_life_penalty += shelf_life::penalty(self.k, p, s) * ((row.expired_qty - lots).max(0.0) + row.over_age_qty);
         }
         b.fixed_demand_penalty += freeze::uncovered_cost(self.model, self.k, p, row.uncovered_fixed_qty);
-        if self.plan.post.runs.starts(&self.plan.post.prod_raw, p, t) {
-            b.setup += self.k.setup[p];
+        let prod_raw = &self.plan.post.prod_raw;
+        for m in self.model.makers(p) {
+            if self.plan.post.runs.starts(self.model, prod_raw, m, t) {
+                b.setup += self.k.setup[m];
+            }
+            b.production += self.model.recipe_extra(m) * qty(prod_raw, m, t);
         }
 
         if ordered > 0.0 {

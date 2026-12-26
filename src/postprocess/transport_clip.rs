@@ -9,6 +9,7 @@ use crate::lp_model::{var_idx, LpModel, SLOT_E, SLOT_I, SLOT_P, SLOT_R, ZERO_TOL
 use crate::schema::ModelWarning;
 
 use super::lanes::{Leg, LegKind, Lanes};
+use super::makers::{made, set_made};
 use super::{PairWeekKey, Runs};
 
 /// Integer plan quantities being clipped, plus the LP solution they were rounded from.
@@ -46,6 +47,13 @@ impl ClipState<'_> {
     fn prod(&self, p: usize, t: usize) -> i64 {
         *self.prod_raw.get(&(p, t)).unwrap_or(&0)
     }
+    /// Quantity of maker `m`, and in the LP solution.
+    fn made(&self, m: usize, t: usize) -> i64 {
+        made(self.model, self.prod_raw, m, t)
+    }
+    fn lp_made(&self, m: usize, t: usize) -> f64 {
+        self.model.maker_value(self.x, m, t)
+    }
     fn ship(&self, p: usize, t: usize) -> i64 {
         *self.ship_out.get(&(p, t)).unwrap_or(&0)
     }
@@ -78,12 +86,12 @@ impl ClipState<'_> {
 
         let mut d_bom = 0.0;
         for (parent_p, tp, bom_qty) in self.model.bom_draws(p, t) {
-            d_bom += bom_qty * (self.prod(parent_p, tp) as f64 - self.lp(parent_p, tp, SLOT_P));
+            d_bom += bom_qty * (self.made(parent_p, tp) as f64 - self.lp_made(parent_p, tp));
         }
         for (parent_p, tp, qty) in self.model.bom_fixed_draws(p, t) {
             let used = |runs: bool| if runs { qty } else { 0.0 };
-            let planned = self.runs.planned_start(parent_p, tp).unwrap_or_else(|| self.lp(parent_p, tp, SLOT_P) > 0.0);
-            d_bom += used(self.runs.starts(self.prod_raw, parent_p, tp)) - used(planned);
+            let planned = self.runs.planned_start(parent_p, tp).unwrap_or_else(|| self.lp_made(parent_p, tp) > 0.0);
+            d_bom += used(self.runs.starts(self.model, self.prod_raw, parent_p, tp)) - used(planned);
         }
 
         let d_out: f64 = legs.iter().map(|leg| self.lanes.delta(leg, self.ship_out, self.x, self.model)).sum();
@@ -153,7 +161,7 @@ impl ClipState<'_> {
     /// the largest rounding excess first. Returns the deficit left and adds the recovery to `cum`.
     fn cut_bom_parents(&mut self, p: usize, t: usize, mut deficit: f64, cum: &mut f64) -> f64 {
         let mut bom_legs = self.model.bom_draws(p, t);
-        let excess = |s: &Self, pp: usize, tp: usize| s.prod(pp, tp) as f64 - s.lp(pp, tp, SLOT_P);
+        let excess = |s: &Self, pp: usize, tp: usize| s.made(pp, tp) as f64 - s.lp_made(pp, tp);
         bom_legs.sort_by(|a, b| {
             excess(self, b.0, b.1)
                 .partial_cmp(&excess(self, a.0, a.1))
@@ -163,17 +171,17 @@ impl ClipState<'_> {
             if deficit <= self.deficit_tol() {
                 break;
             }
-            let made = self.prod(parent_p, tp);
-            if made <= 0 || qty <= 0.0 || self.model.protected_p.contains(&(parent_p, tp)) {
+            let made = self.made(parent_p, tp);
+            if made <= 0 || qty <= 0.0 || self.model.production_is_firm(parent_p, tp) {
                 continue;
             }
             let (moq, lot) = self.model.production_lots(parent_p, tp);
             let keep = round_down_to_lot(made as f64 - deficit / qty, moq, lot, self.floor_slack());
             let cut = made - keep;
             let mut fixed = self.model.bom_fixed_draws(p, t);
-            fixed.retain(|f| f.0 == parent_p && self.runs.starts(self.prod_raw, f.0, f.1));
-            self.prod_raw.insert((parent_p, tp), keep);
-            fixed.retain(|f| !self.runs.starts(self.prod_raw, f.0, f.1));
+            fixed.retain(|f| f.0 == parent_p && self.runs.starts(self.model, self.prod_raw, f.0, f.1));
+            set_made(self.model, self.prod_raw, parent_p, tp, keep);
+            fixed.retain(|f| !self.runs.starts(self.model, self.prod_raw, f.0, f.1));
             let mut freed = (cut as f64) * qty;
             if keep == 0 {
                 freed += fixed.iter().map(|f| f.2).sum::<f64>();
@@ -206,7 +214,7 @@ pub fn clip_transport_to_supply(
 
     for p in order {
         let has_drains = st.lanes.supplies(model, p);
-        let has_bom = model.bom_consumers.get(&p).is_some_and(|v| !v.is_empty());
+        let has_bom = model.bom_consumers.get(&p).is_some_and(|v| !v.is_empty()) || model.recipe_uses(p).next().is_some();
         if (!has_drains && !has_bom) || model.freeze.unlimited.contains(&p) {
             continue;
         }

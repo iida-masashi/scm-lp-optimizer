@@ -49,7 +49,7 @@ impl LimitBuilder<'_> {
         for (&(p, t), v) in &mut self.out.production {
             if m.protected_p.contains(&(p, t)) {
                 raise(v, firm_production(m, p, t), (p, t), &mut over);
-            } else {
+            } else if m.recipes_of(p).is_empty() {
                 let (moq, lot) = m.production_lots(p, t);
                 *v = round_down_to_lot(*v, moq, lot, SLACK) as f64;
             }
@@ -183,6 +183,9 @@ pub(in crate::lp_model) fn firm_receipts(m: &LpModel, p: usize, t: usize) -> f64
 fn only_free_lots(m: &LpModel, free_edges: &HashSet<usize>, p: usize, t: usize) -> Option<(i64, i64)> {
     let pair = &m.all_pairs[p];
     let mut lots = Vec::new();
+    if !m.recipes_of(p).is_empty() {
+        return None;
+    }
     if pair.can_produce && !m.protected_p.contains(&(p, t)) {
         lots.push(m.production_lots(p, t));
     }

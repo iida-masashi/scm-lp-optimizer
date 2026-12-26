@@ -2,6 +2,7 @@ use crate::schema::{
     BomRow, CapacityOverrideRow, ItemLocationRow, LineEligibilityRow,
     LocationRow, OptimizeRequestPayload, ProductionLineRow, SolverConfig, TransportRouteRow,
 };
+use crate::lp_model::recipes::recipe_of;
 use crate::lp_model::options::{is_manual, route_lots_on, ItemOptions};
 use std::collections::{HashMap, HashSet};
 
@@ -31,6 +32,13 @@ pub struct EnrichedBomRow {
     pub valid_to: Option<String>,
 }
 
+/// A `bom` row of a further recipe.
+#[derive(Debug, Clone)]
+pub struct RecipeBomRow {
+    pub recipe_id: String,
+    pub row: EnrichedBomRow,
+}
+
 /// Master-data lookup dictionaries (Rust equivalent of `solver_base._build_master_lookups`).
 #[derive(Debug, Clone, Default)]
 pub struct MasterLookups {
@@ -40,7 +48,9 @@ pub struct MasterLookups {
     pub sku_to_line: HashMap<LocSku, String>,
     pub sku_production_rate: HashMap<LocSku, RateInfo>,
     pub bom_keys: HashSet<LocSku>,
+    /// The standard recipes.
     pub bom_list: Vec<EnrichedBomRow>,
+    pub recipe_bom: Vec<RecipeBomRow>,
     pub transport_keys: HashSet<LocSku>,
     /// The rows of `transport_routes`; see [`MasterLookups::in_plan`].
     pub transport_list: Vec<TransportRouteRow>,
@@ -120,7 +130,25 @@ impl MasterLookups {
     /// `bom`: structure, and line, rate and yield of the made items.
     fn add_bom(&mut self, bom: &[BomRow]) {
         let day = |d: &Option<String>| d.as_deref().map(str::trim).filter(|d| !d.is_empty()).map(str::to_string);
+        let row = |r: &BomRow| EnrichedBomRow {
+            source_location: resolve_bom_source_location(&r.target_location),
+            target_location: r.target_location.clone(),
+            parent_sku: r.parent_sku.clone(),
+            child_sku: r.child_sku.clone(),
+            quantity: r.quantity,
+            fixed_quantity: r.fixed_quantity.unwrap_or(0.0),
+            scrap_rate: normalize_scrap_rate(r.scrap_rate),
+            rate_per_hour: r.rate_per_hour.filter(|&v| v > 0.0),
+            yield_rate: r.yield_rate.filter(|&v| v > 0.0 && v <= 1.0),
+            line_id: r.line_id.clone(),
+            valid_from: day(&r.valid_from),
+            valid_to: day(&r.valid_to),
+        };
         for r in bom {
+            if let Some(id) = recipe_of(&r.recipe_id) {
+                self.recipe_bom.push(RecipeBomRow { recipe_id: id.to_string(), row: row(r) });
+                continue;
+            }
             let rate_key = (r.target_location.clone(), r.parent_sku.clone());
             self.bom_keys.insert(rate_key.clone());
             if let Some(ref line_id) = r.line_id {
@@ -135,20 +163,7 @@ impl MasterLookups {
                 let rate = RateInfo { rate_per_hour, yield_rate: normalize_yield_rate(r.yield_rate) };
                 self.sku_production_rate.entry(rate_key).or_insert(rate);
             }
-            self.bom_list.push(EnrichedBomRow {
-                source_location: resolve_bom_source_location(&r.target_location),
-                target_location: r.target_location.clone(),
-                parent_sku: r.parent_sku.clone(),
-                child_sku: r.child_sku.clone(),
-                quantity: r.quantity,
-                fixed_quantity: r.fixed_quantity.unwrap_or(0.0),
-                scrap_rate: normalize_scrap_rate(r.scrap_rate),
-                rate_per_hour: r.rate_per_hour.filter(|&v| v > 0.0),
-                yield_rate: r.yield_rate.filter(|&v| v > 0.0 && v <= 1.0),
-                line_id: r.line_id.clone(),
-                valid_from: day(&r.valid_from),
-                valid_to: day(&r.valid_to),
-            });
+            self.bom_list.push(row(r));
         }
     }
 

@@ -1,6 +1,6 @@
 # 設計: 代替製法
 
-状態: 設計のみ（未実装）。対象は [#4](https://github.com/iida-masashi/scm-lp-optimizer/issues/4)。
+状態: 実装済み。使い方は[データ辞書 3.24](data_dictionary.md#324-追加の製法-recipes--firm_recipe_production)、数式は[数理モデル 5.3.11](mathematical_formulation.md#5311-追加の製法lp_modelrecipesrs)。対象は [#4](https://github.com/iida-masashi/scm-lp-optimizer/issues/4)。
 
 同じ拠点の同じ品目を、部材・ライン・費用の違う複数の製法で作れるようにする設計です。費用で製法を選び、能力や部材が足りないときは別の製法へ振り替えます。
 
@@ -34,8 +34,9 @@
 - `recipes` の行に対応する `bom` の行がない。部材なしで作れる製法になるため。
 - `bom.recipe_id` に対応する `recipes` の行がない。
 - 標準の製法（`recipe_id` のない `bom`）がない品目に、追加の製法がある。
-- `setup_carryover` のラインを使う品目に、追加の製法がある。
+- `milp` で、`setup_carryover` のラインを使う品目に、追加の製法がある。
 - `legacy_openscm_parity: true` で `recipes` を使う。
+- 同じキーの行が2つ以上ある、`line_id` が `lines` にない、上限が下限やロットより小さくて生産できない。
 
 製法を選ばせるかどうかは、行ごとの `usage` で切り替える。代替ラインや輸送ルートと同じ考え方にそろえ、全体の設定項目は増やさない。
 
@@ -43,7 +44,7 @@
 
 - **下限**: 使う製法ごとに守る。品目と製法の両方に下限があれば、大きいほうを使う。
 - **上限**: `item_locations.max_production_qty` は全製法の合計、`recipes.max_production_qty` はその製法だけに効く。
-- **加工費**: 標準の製法の `item_locations.cost` は部材費を含む標準原価で、部材費を引いた残りを加工費として使っている。追加の製法では部材が違うため、部材費を含まない加工費を直接入れる。部材費は、部材の調達や生産の費用として計画に入る。
+- **加工費**: 標準の製法の `item_locations.cost` は部材費を含む標準原価で、部材費を引いた残りを加工費として使っている。`cost` がなければ `config.production_cost` を使う。追加の製法では部材が違うため、部材費を含まない加工費を直接入れる。部材費は、部材の調達や生産の費用として計画に入る。
 - **リードタイム**: `item_locations.production_lt` を全製法で共通に使う。
 - **代替ライン**: `line_eligibility` は標準の製法だけに効く。追加の製法を別のラインでも作れるときは、製法をもう1つ登録する。
 - **確定数量**: 確定した週の `production_qty` は、標準の製法で作るとみなす。追加の製法で確定した分は、新しい表 `firm_recipe_production`（`location`、`sku`、`recipe_id`、`week_start`、`qty`）で渡す。確定数量を超えたらエラーにする。
@@ -131,9 +132,9 @@ A を今の LP に変数と行を足して作り、B を別の拠点として表
 
 代替ラインの変数は `constraints.production_capacity: false` のときは作られません。製法は部材と費用でも選ぶため、この場合も作ります。
 
-## 6. 決めること
+## 6. 決めたこと
 
-| 項目 | 案 |
+| 項目 | 内容 |
 | :--- | :--- |
 | 製法ごとのリードタイム | 最初は共通にする。違う場合が実際にあれば、後で加える |
 | 製法ごとの生産割合（例: 7対3） | 含めない。必要なら `sourcing_quotas` を広げる |

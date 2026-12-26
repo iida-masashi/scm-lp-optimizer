@@ -177,10 +177,10 @@ pub(super) fn missing_bom_warnings(model: &LpModel) -> Vec<ModelWarning> {
     let mut cells: Vec<(usize, usize)> = model.without_bom.iter().copied().collect();
     cells.sort_unstable();
     let firm = |&(p, t): &(usize, usize)| model.protected_p.contains(&(p, t));
-    let made = |&(p, t): &(usize, usize)| model.fact(p, t).is_some_and(|r| r.production_qty > 0);
+    let made = |&(p, t): &(usize, usize)| model.firm_made(p, t) > 0;
     let (firm_cells, open): (Vec<_>, Vec<_>) = cells.into_iter().partition(firm);
     let firm_cells: Vec<_> = firm_cells.into_iter().filter(made).collect();
-    let open: Vec<_> = open.into_iter().filter(|&(p, t)| !model.start_blocked(p, t)).collect();
+    let open: Vec<_> = open.into_iter().filter(|&(p, t)| !model.start_blocked(p, t) && model.production_blocked(p, t)).collect();
     let mut out = Vec::new();
     for (code, cells, text) in [
         ("bom_not_valid", open, "生産開始週に有効な部品表（bom の valid_from / valid_to）の行がないため、生産しない計画にしました"),
@@ -218,11 +218,11 @@ impl LpModel {
 
     /// Nothing can be planned to finish in week `t`: no valid BOM, inside the lead time, or no start leads there.
     pub fn production_blocked(&self, p: usize, t: usize) -> bool {
-        self.without_bom.contains(&(p, t)) || self.start_blocked(p, t)
+        self.makers(p).all(|m| self.maker_blocked(m, t))
     }
 
     /// [`LpModel::production_blocked`] for other reasons than the BOM.
-    fn start_blocked(&self, p: usize, t: usize) -> bool {
+    pub(super) fn start_blocked(&self, p: usize, t: usize) -> bool {
         if self.substitution.supply_blocked(p, t) {
             return true;
         }
@@ -309,9 +309,12 @@ impl LpModel {
         }
     }
 
-    /// Hours one good unit of pair `p` finished in week `t` takes on its line (`1 / (rate * yield)`), if it
+    /// Hours one good unit of maker `p` finished in week `t` takes on its line (`1 / (rate * yield)`), if it
     /// has a rate.
     pub fn hours_per_unit(&self, p: usize, t: usize) -> Option<f64> {
+        if let Some(hours) = self.recipe_hours(p, t) {
+            return hours;
+        }
         if let Some(weekly) = self.weekly_rates.get(&p) {
             return weekly[t].0.map(|r| 1.0 / r);
         }

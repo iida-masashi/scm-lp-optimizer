@@ -14,7 +14,7 @@ use crate::schema::{
 use super::lp::{FormulatedLp, SparseRow};
 use super::objective::ObjectiveCoeffs;
 use super::soft::SoftKind;
-use super::{var_idx, LpModel, SLOT_I, SLOT_P, SLOT_R, SLOT_U};
+use super::{var_idx, LpModel, SLOT_I, SLOT_R, SLOT_U, V_SLOTS};
 
 #[derive(Debug, Clone, Default)]
 pub struct Freeze {
@@ -151,16 +151,16 @@ pub(super) fn set_need(model: &mut LpModel) {
         return;
     }
     let mut need = vec![vec![0.0; model.t_len]; model.n];
-    let made = |p: usize, t: usize| model.fact(p, t).map_or(0.0, |r| r.production_qty as f64);
+    let made = |maker: usize, t: usize| model.firm_made(maker, t) as f64;
     for (p, row) in need.iter_mut().enumerate() {
         for (t, q) in row.iter_mut().enumerate() {
             for (parent, tp, qty) in model.bom_draws(p, t) {
-                if model.protected_p.contains(&(parent, tp)) {
+                if model.production_is_firm(parent, tp) {
                     *q += qty * made(parent, tp);
                 }
             }
             for (parent, tp, qty) in model.bom_fixed_draws(p, t) {
-                if model.protected_p.contains(&(parent, tp)) && made(parent, tp) > 0.0 {
+                if model.production_is_firm(parent, tp) && made(parent, tp) > 0.0 {
                     *q += qty;
                 }
             }
@@ -210,13 +210,15 @@ pub(super) fn add_columns(model: &LpModel, cfg: &SolverConfig, k: &ObjectiveCoef
             }
         }
     }
+    let base = model.n * t_len * V_SLOTS;
+    let recipe_cols = base..base + model.recipes.list.len() * t_len;
     for &p in &f.unlimited {
         for t in 0..t_len {
             let mut free: HashSet<usize> = model
                 .bom_draws(p, t)
                 .into_iter()
-                .filter(|&(parent, tp, _)| !model.protected_p.contains(&(parent, tp)))
-                .map(|(parent, tp, _)| var_idx(parent, tp, SLOT_P, t_len))
+                .filter(|&(parent, tp, _)| !model.production_is_firm(parent, tp))
+                .flat_map(|(parent, tp, _)| model.maker_terms(parent, tp).into_iter().map(|term| term.0))
                 .collect();
             for &e in &model.edge_index.from[p] {
                 let (src, dst, lt, _) = model.transport_edges[e];
@@ -229,7 +231,7 @@ pub(super) fn add_columns(model: &LpModel, cfg: &SolverConfig, k: &ObjectiveCoef
                     }
                 }
             }
-            lp.eq_rows[p * t_len + t].terms.retain(|&(col, v)| v > 0.0 || !free.contains(&col));
+            lp.eq_rows[p * t_len + t].terms.retain(|&(col, v)| !free.contains(&col) || (v > 0.0 && !recipe_cols.contains(&col)));
         }
     }
     allow_fixed_plan(model, lp);

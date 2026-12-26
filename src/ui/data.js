@@ -25,7 +25,11 @@ const DATA_TABLES = [
     ['overtime_cost','n'], ['max_overtime','n'], ['min_usage','n'], ['min_usage_penalty','n'], ['setup_carryover','b'], ['setup_item','s']] },
   { key: 'bom', group: 'マスタ', label: 'BOM', cols: [
     ['target_location','s','r'], ['parent_sku','s','r'], ['child_sku','s','r'], ['quantity','n','r'], ['fixed_quantity','n'], ['line_id','s'],
-    ['rate_per_hour','n'], ['yield_rate','n'], ['scrap_rate','n'], ['valid_from','s'], ['valid_to','s']] },
+    ['rate_per_hour','n'], ['yield_rate','n'], ['scrap_rate','n'], ['valid_from','s'], ['valid_to','s'], ['recipe_id','s']] },
+  { key: 'recipes', group: 'マスタ', label: '追加の製法', cols: [
+    ['location','s','r'], ['sku','s','r'], ['recipe_id','s','r'], ['line_id','s'], ['rate_per_hour','n'], ['yield_rate','n'],
+    ['variable_manufacturing_cost','n'], ['setup_cost','n'], ['setup_time_hours','n'], ['min_production_qty','i'], ['production_lot_size','i'],
+    ['max_production_qty','i'], ['valid_from','s'], ['valid_to','s'], ['usage',['auto','manual']]] },
   { key: 'transport_routes', group: 'マスタ', label: '輸送ルート', cols: [
     ['from_location','s','r'], ['to_location','s','r'], ['sku','s','r'], ['transport_lt','i'],
     ['transport_cost_per_unit','n'], ['min_shipping_qty','i'], ['shipping_lot_size','i'], ['max_shipping_qty','i'], ['quota_pct','n'],
@@ -52,6 +56,8 @@ const DATA_TABLES = [
     ['location','s','r'], ['sku','s','r'], ['week_start','s','r'], ['sales_qty','n'], ['unit_price','n','p'],
     ['dependent_demand_qty','n'], ['production_qty','i'], ['replenishment_qty','i'], ['order_release_qty','i'],
     ['safety_stock_weeks','n'], ['production_fence_weeks','i'], ['replenishment_fence_weeks','i'], ['is_fixed','b']] },
+  { key: 'firm_recipe_production', group: 'トランザクション', label: '確定した製法別の生産', cols: [
+    ['location','s','r'], ['sku','s','r'], ['recipe_id','s','r'], ['week_start','s','r'], ['qty','i','r']] },
   { key: 'init_inventory', group: 'トランザクション', label: '期首在庫', cols: [
     ['location','s','r'], ['sku','s','r'], ['qty','n','r']] },
   { key: 'init_lots', group: 'トランザクション', label: '期首ロット', cols: [

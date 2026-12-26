@@ -65,6 +65,7 @@
 
 * **計画条件の切り替え**: コスト種別ごとの重み（`cost_weights`）、制約ごとの有効・無効（`constraints`）、保管コストの計算基準（`holding_cost_basis`）を、マスタを変えずに `config` で指定できます（[データ辞書 2章](docs/data_dictionary.md#2-ソルバー設定-config-solverconfig)）。
 * **品目ごとの処理の選択**: 供給元の選び方、期限切れ在庫の扱い、ロットの適用、受注残の扱い、前倒しの上限、緊急時だけ使うラインと経路などを、マスタの行ごとに選べます（[データ辞書 3.23](docs/data_dictionary.md#323-行ごとの処理の選択)）。
+* **製法の選択**: 同じ品目を、部材・ライン・費用の違う複数の製法で作れます。費用で選び、能力や部材が足りないときは別の製法へ振り替えます（[データ辞書 3.24](docs/data_dictionary.md#324-追加の製法-recipes--firm_recipe_production)）。
 * **需要の優先順位と納期**: 需要を区分（受注・予測、顧客グループなど）に分け、優先順位かペナルティの倍率で差をつけられます。品目別の最大遅延と、前回計画からの変動幅も指定できます。
 * **供給元と物流**: 供給元の費用による選択（`dynamic_sourcing`）、生産・輸送・調達の期間別の目標配分、荷役の能力と費用、輸送手段の固定費と台数を扱います。
 * **期間と数量で変わる条件**: リードタイム、生産レート、歩留まりは期間別に、単価は数量の区間別（残業、数量割引など）に指定できます。
@@ -167,6 +168,7 @@ flowchart LR
 | $U_{p,t}$ | 週 $t$ の未充足需要（欠品 / バックオーダー） |
 | $SS_{p,t}$ | 週 $t$ 末の安全在庫目標の未達量 |
 | $TR_{e,t}$ | 輸送ルート $e$ の週 $t$ 着の輸送量 |
+| $X_{r,t}$ | 追加の製法 $r$ で作る量（$P_{p,t}$ の内数、`recipes` があるとき） |
 | $D^P_{p,t}, D^R_{p,t}$ | 前回計画からの変動量（`plan_stability_lambda` > 0 のとき） |
 
 ### 5.2 目的関数とモード切替
@@ -299,6 +301,7 @@ CLI の `--objective` は入力 JSON の `config.profit_maximization` より優�
 | `bom` | 任意 | 部品表マスタ。製造拠点 (`target_location`)、親品目 (`parent_sku`)、子品目 (`child_sku`)、構成員数 (`quantity`)、使用ライン (`line_id`)、時間あたり生産レート (`rate_per_hour`)、歩留まり (`yield_rate`)、スクラップ率 (`scrap_rate`)、有効期間 (`valid_from` / `valid_to`: 親の着手週が範囲内の行のみ有効) を定義します。 |
 | `transport_routes` | 任意 | 拠点間輸送ルートマスタ。出荷元 (`from_location`)、入荷先 (`to_location`)、品目 (`sku`)、輸送LT (`transport_lt`)、単位輸送費 (`transport_cost_per_unit`)、輸送ロット、配分比率 (`quota_pct`) を定義します。 |
 | `line_eligibility` | 任意 | 代替ライン（`location` / `sku` / `line_id` / `efficiency_rate` / `usage`）。主ラインの超過分を代替ラインへ逃がす変数 `PA` を追加し、内訳は `alt_line_usage` に返します。 |
+| `recipes` / `firm_recipe_production` | 任意 | 追加の製法（部材は `bom.recipe_id` で指定）/ 確定した生産のうち追加の製法で作る分。 |
 | `uom_factors` | 任意 | 品目の UOM 換算係数（`sku` / `uom` / `factor`）。`locations[].storage_capacity_uom` と組み合わせて保管能力の消費係数を決めます。 |
 | `init_lots` | 任意 | 期首ロット（`location` / `sku` / `qty` / `expiry_week`）。FEFO で週別の失効見込みを在庫収支に反映します。`init_inventory` が無いペアは合計が期首在庫になります。 |
 | `lines` | 任意 | 製造ライン能力マスタ。拠点 (`location`)、ラインID (`line_id`)、最大能力 (`max_capacity`)、週間稼働時間 (`available_hours_per_week`) を定義します。 |
@@ -328,6 +331,7 @@ CLI の `--objective` は入力 JSON の `config.profit_maximization` より優�
 | `edits` | `Array` | 入力時の `facts` から値が変化したセルのみを抽出した差分リスト。呼び出し側システム（DBやUI）での差分更新（Delta Update）に利用できます。 |
 | `warnings` | `Array` | モデル警告（`code` / `location` / `sku` / `week` / `message`）。`code` の一覧は [データ辞書](docs/data_dictionary.md#4-出力ルート構造-optimizeresponsepayload) を参照。 |
 | `alt_line_usage` | `Array` | 代替ラインへの割当内訳（ロットに丸める前。計画列には保存されない）。最終計画の内訳は `line_utilizations` にある。 |
+| `recipe_production` | `Array` | 最終計画のうち、追加の製法で作る分。次の計画の `firm_recipe_production` に渡せます。 |
 | `cost_summary` | `Object` | 総コストと種別ごとの内訳。ソルバーの解（`solver_solution`）と最終計画（`final_plan`）の両方。項目は [データ辞書](docs/data_dictionary.md#41-総コストと内訳-cost_summary) を参照。 |
 | `capacity_deviations` | `Array` | 能力の拡張（残業など）、保管能力の超過、最低稼働の未達。ライン・拠点と週ごとの量と費用。 |
 | `demand_fulfillment` / `handling_loads` / `vehicle_usage` / `sourcing_shares` / `substitution_flows` | `Array` | 需要区分別の充足、荷役量、輸送手段の台数、供給元ごとの割合、品目の代替。 |
@@ -475,7 +479,7 @@ python templates/csv_to_json.py \
   --output response_from_csv.json
 ```
 
-`templates/csv/` には以下の25ファイルが用意されています：
+`templates/csv/` には以下の27ファイルが用意されています：
 * [`config.json`](templates/csv/config.json): ソルバー設定パラメータ
 * [`facts.csv`](templates/csv/facts.csv): 週次販売需要・計画テーブル
 * [`item_locations.csv`](templates/csv/item_locations.csv): 拠点×品目マスタ（LT・ロット・単価・原価・販売変動費・調達可否）
@@ -490,6 +494,8 @@ python templates/csv_to_json.py \
 * [`transport_capacities.csv`](templates/csv/transport_capacities.csv): 区間ごとの輸送能力
 * [`calendar_closures.csv`](templates/csv/calendar_closures.csv): 休業週
 * [`line_eligibility.csv`](templates/csv/line_eligibility.csv): 代替ライン
+* [`recipes.csv`](templates/csv/recipes.csv): 追加の製法
+* [`firm_recipe_production.csv`](templates/csv/firm_recipe_production.csv): 確定した生産のうち追加の製法で作る分
 * [`uom_factors.csv`](templates/csv/uom_factors.csv): 保管単位の換算係数
 * [`init_lots.csv`](templates/csv/init_lots.csv): 期首ロット（失効週）
 * [`demand_classes.csv`](templates/csv/demand_classes.csv): 需要区分
@@ -598,6 +604,7 @@ scm-lp-optimizer/
 │   │   ├── sourcing.rs                # 供給元の配分
 │   │   ├── logistics.rs               # 荷役・輸送手段・入出庫の処理日数
 │   │   ├── periods.rs                 # 期間別のリードタイム・生産レート・歩留まり
+│   │   ├── recipes.rs                 # 追加の製法（検査・変数・制約行・費用）
 │   │   ├── tiers.rs                   # 数量別の単価
 │   │   ├── shelf_life.rs              # 有効期限
 │   │   ├── substitution.rs            # 後継品への切り替え
@@ -616,6 +623,7 @@ scm-lp-optimizer/
 │   ├── postprocess/                   # LP解 → 整数計画への後処理パイプライン
 │   │   ├── mod.rs                     # パイプライン (extract_postprocess_output)・facts への書き戻し
 │   │   ├── rounding.rs                # ロット丸め・確定セル復元・輸送量の初期化
+│   │   ├── makers.rs                  # 製法ごとの生産量
 │   │   ├── lanes.rs                   # 調達元ごとの引当（動的調達は経路別の出荷表）
 │   │   ├── runs.rs                    # 週をまたぐ段取りの範囲と、ロットへの切り下げ
 │   │   ├── capacity_clip.rs           # ライン/拠点能力クリップ（数量・時間モード共通、代替ライン溢れ）
@@ -660,6 +668,7 @@ scm-lp-optimizer/
     ├── profit_objective_test.rs       # 利益最大化モード
     ├── parity_test.rs                 # openSCM との数値パリティ（7シナリオ、互換モード）
     ├── master_flags_test.rs           # マスタの行ごとの処理の選択
+    ├── recipes_test.rs                # 追加の製法（乱数検査、別の拠点で表した計画との比較を含む）
     ├── limits_test.rs                 # 週別の上限・輸送能力・最大ロット・休業週
     ├── route_lots_and_caps_test.rs    # 経路別の輸送ロット・配分と動的調達の併用・調達能力
     ├── psi_balance_test.rs            # PSI 明細の収支

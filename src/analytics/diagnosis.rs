@@ -85,7 +85,7 @@ pub fn compute_root_causes(
     req: &OptimizeRequestPayload,
 ) -> Vec<RootCauseDiagnostic> {
     let costs = objective_coeffs(model, &req.config);
-    let supply = weighted_supply_unit_costs(model, &costs.pairs, req.config.cost_weights.transport);
+    let supply = weighted_supply_unit_costs(model, &costs.pairs, req.config.cost_weights);
     let mut routes: HashMap<_, Vec<_>> = HashMap::new();
     for r in &req.transport_routes {
         routes.entry((r.to_location.as_str(), r.sku.as_str())).or_default().push(r);
@@ -141,7 +141,7 @@ fn diagnose_single_row(ctx: &DiagnosisContext<'_>, row: &SkuPsiDetailRow) -> Roo
     }
 
     // Case B: Node produces directly (e.g. Plant SKU has direct demand or shortage)
-    check_own_line(ctx, &mut trace, row, deficit_amount);
+    check_own_lines(ctx, &mut trace, row, deficit_amount);
     check_limits(ctx, &mut trace, row, t);
     check_handling(ctx, &mut trace, row, t);
     if is_shortage {
@@ -444,12 +444,27 @@ fn check_frozen_fence(ctx: &DiagnosisContext<'_>, trace: &mut Trace, row: &SkuPs
     }
 }
 
-/// The node's own primary line is (nearly) full in the week.
-fn check_own_line(ctx: &DiagnosisContext<'_>, trace: &mut Trace, row: &SkuPsiDetailRow, deficit_amount: f64) {
+/// The lines of the item's recipes.
+fn check_own_lines(ctx: &DiagnosisContext<'_>, trace: &mut Trace, row: &SkuPsiDetailRow, deficit_amount: f64) {
     if !row.can_produce {
         return;
     }
-    let Some(line_id) = row.line_id.as_deref() else { return };
+    let m = ctx.model;
+    let mut lines: Vec<&str> = row.line_id.as_deref().into_iter().collect();
+    if let Some(&p) = m.pair_idx_map.get(&(row.location.clone(), row.sku.clone())) {
+        lines.extend(m.recipes_of(p).iter().filter_map(|&r| m.maker_line(r)).map(String::as_str));
+    }
+    let mut seen = Vec::new();
+    for line in lines {
+        if !seen.contains(&line) {
+            seen.push(line);
+            check_own_line(ctx, trace, row, line, deficit_amount);
+        }
+    }
+}
+
+/// The line is (nearly) full in the week.
+fn check_own_line(ctx: &DiagnosisContext<'_>, trace: &mut Trace, row: &SkuPsiDetailRow, line_id: &str, deficit_amount: f64) {
     let Some(lu) = ctx.line_util(&row.location, line_id, &row.week_start) else { return };
     if !(lu.utilization_pct >= 90.0 || lu.is_bottleneck) {
         return;
@@ -696,7 +711,10 @@ fn push_line_capacity_action(
             .pair_idx_map
             .get(&sk)
             .zip(model.weeks.iter().position(|w| w == week_start))
-            .and_then(|(&p, t)| model.hours_per_unit(p, t))
+            .and_then(|(&p, t)| {
+                let runs_here = |&m: &usize| model.maker_line(m).is_some_and(|l| l == line_id);
+                model.hours_per_unit(model.makers(p).find(runs_here).unwrap_or(p), t)
+            })
             .map(|h| (1.0 / h).max(1e-9))
             .unwrap_or(1.0);
         let extra_hours = (extra_qty / rph).ceil();

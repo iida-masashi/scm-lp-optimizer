@@ -13,6 +13,7 @@ pub mod lp;
 pub mod objective;
 pub mod options;
 pub mod periods;
+pub mod recipes;
 pub mod routes;
 pub mod shelf_life;
 pub mod soft;
@@ -178,6 +179,8 @@ pub struct LpModel {
     pub projected_expiries: Option<Vec<Vec<f64>>>,
     /// Alternate-line spillover edges.
     pub alt_line_edges: Vec<AltLineEdge>,
+    /// Recipes besides the standard one of each item.
+    pub recipes: recipes::Recipes,
     /// All routes of destinations that use dynamic sourcing (subset of `transport_edges`).
     pub dynamic_transport_edges: Vec<(usize, usize, i64, f64)>,
     /// Firm purchase arrival `A` per protected replenishment cell `(pair, week)`.
@@ -289,7 +292,7 @@ impl LpModel {
         self.receipts.as_ref().map_or(0.0, |r| r[p][t]) + self.firm_purchase_rhs.get(&(p, t)).copied().unwrap_or(0.0)
     }
 
-    /// `(moq, lot_size)` for production of pair `p` in week `t` (default `(0, 1)`). Where runs go on
+    /// `(moq, lot_size)` for production of maker `p` in week `t` (default `(0, 1)`). Where runs go on
     /// over several weeks, a single week has none, see [`LpModel::run_lots`].
     pub fn production_lots(&self, p: usize, t: usize) -> (i64, i64) {
         if self.carries_setup(p, t) {
@@ -298,10 +301,9 @@ impl LpModel {
         self.run_lots(p, t)
     }
 
-    /// `(moq, lot_size)` for a whole production run of pair `p` that ends in week `t`.
+    /// `(moq, lot_size)` for a whole production run of maker `p` that ends in week `t`.
     pub fn run_lots(&self, p: usize, t: usize) -> (i64, i64) {
-        let lots = self.lookups.production_lot_map.get(&self.key(p)).copied().unwrap_or((0, 1));
-        discrete::lots_at(lots, t < self.discrete.setups, t < self.discrete.production_lots)
+        discrete::lots_at(self.master_lots(p), t < self.discrete.setups, t < self.discrete.production_lots)
     }
 
     /// `(moq, lot_size)` for inbound shipping of pair `p` arriving in week `t` (default `(0, 1)`): those of its
@@ -324,11 +326,6 @@ impl LpModel {
         let lots = self.lookups.procurement_lot_map.get(&self.key(p)).copied().unwrap_or((0, 1));
         let discrete = te < self.discrete.procurement;
         discrete::lots_at(lots, discrete, discrete)
-    }
-
-    /// Cost of one production run of pair `p` (0 when not set).
-    pub fn setup_cost(&self, p: usize) -> f64 {
-        self.lookups.setup_cost_map.get(&self.key(p)).copied().unwrap_or(0.0).max(0.0)
     }
 
     /// Line quantity capacity in week `t`: weekly override, else the static line capacity, else 0.
@@ -361,8 +358,8 @@ impl LpModel {
             .unwrap_or(0.0)
     }
 
-    /// A line runs in hours mode when it has hours and every pair on it has a production rate.
-    pub fn line_is_time_based(&self, loc: &str, line: &str, pairs: &[usize]) -> bool {
+    /// A line runs in hours mode when it has hours and every maker on it has a production rate.
+    pub fn line_is_time_based(&self, loc: &str, line: &str, makers: &[usize]) -> bool {
         let hours = self
             .lookups
             .line_hours
@@ -370,12 +367,13 @@ impl LpModel {
             .copied()
             .unwrap_or(0.0);
         hours > 0.0
-            && pairs
-                .iter()
-                .all(|&p| self.lookups.sku_production_rate.contains_key(&self.key(p)))
+            && makers.iter().all(|&m| match self.recipe_hours(m, 0) {
+                Some(hours) => hours.is_some(),
+                None => self.lookups.sku_production_rate.contains_key(&self.key(m)),
+            })
     }
 
-    /// BOM draws on supplier `p` in week `t`: `(parent, parent completion week, effective qty)`,
+    /// BOM draws on supplier `p` in week `t`: `(maker of the parent, parent completion week, effective qty)`,
     /// restricted to BOM rows whose validity window covers the parent's start week.
     pub fn bom_draws(&self, p: usize, t: usize) -> Vec<(usize, usize, f64)> {
         let mut out = Vec::new();
@@ -388,13 +386,14 @@ impl LpModel {
                 }
             }
         }
+        out.extend(self.recipe_draws(p, t, false));
         out
     }
 
-    /// Fixed BOM draws on supplier `p` in week `t`: `(parent, parent completion week, quantity if the
+    /// Fixed BOM draws on supplier `p` in week `t`: `(maker of the parent, parent completion week, quantity if the
     /// parent is produced)`.
     pub fn bom_fixed_draws(&self, p: usize, t: usize) -> Vec<(usize, usize, f64)> {
-        let mut out = Vec::new();
+        let mut out = self.recipe_draws(p, t, true);
         let (Some(fixed), Some(edges)) = (self.bom_fixed.get(&p), self.bom_consumers.get(&p)) else {
             return out;
         };

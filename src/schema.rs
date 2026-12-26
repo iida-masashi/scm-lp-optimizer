@@ -539,6 +539,9 @@ pub struct BomRow {
     pub target_location: String,
     pub parent_sku: String,
     pub child_sku: String,
+    /// Row of a further recipe (`recipes`), whose line, rate and yield are set there; the standard recipe if absent.
+    #[serde(default)]
+    pub recipe_id: Option<String>,
     pub quantity: f64,
     /// Consumed once per production run (week with production), whatever its size (MILP).
     #[serde(default)]
@@ -749,6 +752,56 @@ pub struct LineEligibilityRow {
     pub usage: Option<SourceUsage>,
 }
 
+/// Further recipe of an item, besides the standard one in the rows of `bom` without a `recipe_id`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RecipeRow {
+    pub location: String,
+    pub sku: String,
+    pub recipe_id: String,
+    /// Default, as for the rate, the yield, the costs and the setup time: that of the standard recipe.
+    #[serde(default)]
+    pub line_id: Option<String>,
+    #[serde(default)]
+    pub rate_per_hour: Option<f64>,
+    #[serde(default)]
+    pub yield_rate: Option<f64>,
+    /// Cost per unit without components.
+    #[serde(default)]
+    pub variable_manufacturing_cost: Option<f64>,
+    #[serde(default)]
+    pub setup_cost: Option<f64>,
+    #[serde(default)]
+    pub setup_time_hours: Option<f64>,
+    /// Per week in which the recipe is used; the item's minimum applies too.
+    #[serde(default)]
+    pub min_production_qty: Option<i64>,
+    /// Default: the item's.
+    #[serde(default)]
+    pub production_lot_size: Option<i64>,
+    /// Most units of this recipe per week.
+    #[serde(default)]
+    pub max_production_qty: Option<i64>,
+    /// First and last production start week (ISO dates, inclusive).
+    #[serde(default)]
+    pub valid_from: Option<String>,
+    #[serde(default)]
+    pub valid_to: Option<String>,
+    /// Default: `auto`.
+    #[serde(default)]
+    pub usage: Option<SourceUsage>,
+}
+
+/// Part of the firm production that a further recipe makes; the rest is made by the standard one. Rows of weeks
+/// without firm production are ignored, so that `recipe_production` of the last plan can be passed on.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FirmRecipeProductionRow {
+    pub location: String,
+    pub sku: String,
+    pub recipe_id: String,
+    pub week_start: String,
+    pub qty: i64,
+}
+
 /// SKU unit-of-measure conversion: `1 storage_uom = factor base units`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UomFactorRow {
@@ -785,6 +838,18 @@ pub struct AltLineUsageRow {
     pub alt_line: String,
     pub week_start: String,
     pub qty: f64,
+}
+
+/// Production of a further recipe in the final plan; the rest of the item's production uses the standard one.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RecipeProductionRow {
+    pub location: String,
+    pub sku: String,
+    pub recipe_id: String,
+    pub week_start: String,
+    pub qty: i64,
+    #[serde(default)]
+    pub line_id: Option<String>,
 }
 
 /// Initial inventory balance per `(location, sku)`.
@@ -1098,6 +1163,10 @@ pub struct OptimizeRequestPayload {
     #[serde(default)]
     pub line_eligibility: Vec<LineEligibilityRow>,
     #[serde(default)]
+    pub recipes: Vec<RecipeRow>,
+    #[serde(default)]
+    pub firm_recipe_production: Vec<FirmRecipeProductionRow>,
+    #[serde(default)]
     pub uom_factors: Vec<UomFactorRow>,
     #[serde(default)]
     pub init_lots: Vec<InitLotRow>,
@@ -1162,6 +1231,9 @@ pub struct LineSkuBreakdown {
     /// The line is an alternate line of the item (`line_eligibility`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub alternate: bool,
+    /// Made by a further recipe (`recipes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1521,6 +1593,8 @@ pub struct OptimizeResponsePayload {
     pub warnings: Vec<ModelWarning>,
     #[serde(default)]
     pub alt_line_usage: Vec<AltLineUsageRow>,
+    #[serde(default)]
+    pub recipe_production: Vec<RecipeProductionRow>,
     /// `None` when there was nothing to plan.
     #[serde(default)]
     pub cost_summary: Option<CostSummary>,

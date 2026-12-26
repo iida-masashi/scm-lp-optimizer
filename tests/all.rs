@@ -23,6 +23,7 @@ mod periods_test;
 mod planning_options_test;
 mod profit_objective_test;
 mod psi_balance_test;
+mod recipes_test;
 mod route_lots_and_caps_test;
 mod run_control_test;
 mod scm_fixes_test;

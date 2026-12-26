@@ -23,7 +23,7 @@ pub struct ObjectiveCoeffs {
     /// Value of one unit of ending inventory: `kappa * v`, or the master value in profit
     /// maximization (capped below v so that stocking up can never pay for itself).
     pub terminal_credit: Vec<f64>,
-    /// Cost of one production run (charged on the MILP's setup binaries).
+    /// Cost of one production run per maker (charged on the MILP's setup binaries).
     pub setup: Vec<f64>,
     /// Penalty per unit and week of open backlog (backorder SKUs).
     pub backlog: Vec<f64>,
@@ -50,12 +50,12 @@ impl ObjectiveCoeffs {
             pc.replen *= w.transport;
             pc.procure *= w.procurement;
         }
-        let supply = weighted_supply_unit_costs(model, &self.pairs, w.transport);
+        let supply = weighted_supply_unit_costs(model, &self.pairs, w);
         for (p, supply) in supply.iter().enumerate() {
             self.ss_penalty[p] *= w.safety_stock;
-            self.setup[p] *= w.setup;
             self.terminal_credit[p] = self.terminal_credit[p].min(0.99 * supply);
         }
+        self.setup.iter_mut().for_each(|s| *s *= w.setup);
         self.backlog.iter_mut().for_each(|b| *b *= w.backlog);
         self.weights = w;
         self
@@ -86,7 +86,6 @@ pub fn unit_costs(model: &LpModel, cfg: &SolverConfig) -> ObjectiveCoeffs {
 
     let mut ss_penalty = vec![0.0; n];
     let mut terminal_credit = vec![0.0; n];
-    let mut setup = vec![0.0; n];
     for p in 0..n {
         let v = supply_unit_cost[p];
         let mut ss_pen = cfg.ss_violation_penalty;
@@ -104,7 +103,6 @@ pub fn unit_costs(model: &LpModel, cfg: &SolverConfig) -> ObjectiveCoeffs {
                 _ => kappa * v,
             };
         }
-        setup[p] = model.setup_cost(p);
     }
     ObjectiveCoeffs {
         pairs,
@@ -112,7 +110,7 @@ pub fn unit_costs(model: &LpModel, cfg: &SolverConfig) -> ObjectiveCoeffs {
         ss_penalty,
         ss_cap,
         terminal_credit,
-        setup,
+        setup: (0..model.maker_count()).map(|m| model.setup_cost(m)).collect(),
         backlog: (0..n).map(|p| backlog_penalty(model, cfg, p)).collect(),
         weights: CostWeights::default(),
     }

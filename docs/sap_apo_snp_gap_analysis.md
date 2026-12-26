@@ -4,11 +4,11 @@
 
 `scm-lp-optimizer` は、多段階の在庫収支、BOM、リードタイム、ライン能力、保管能力、安全在庫、欠品コスト、生産ロットと段取りを扱えます。SNP オプティマイザの中核にあたる部分は備わっています。
 
-需要の優先順位、供給元の配分、荷役と輸送手段、期間別の条件、有効期限、製品の後継、部分計画にも対応しています。比較した50項目の内訳は、対応 36、一部 10、なし 4 です。
+需要の優先順位、供給元の配分、荷役と輸送手段、期間別の条件、有効期限、製品の後継、部分計画にも対応しています。比較した50項目の内訳は、対応 37、一部 10、なし 3 です。
 
 残る不足は次の2つに集中しています。
 
-1. **製法と段取り**: 代替 BOM と段取りの順序は扱えません。
+1. **段取りの順序**: 品目の順番で変わる段取りの費用と時間は扱えません。
 2. **規模と計画の種類**: 集約と日次の計画はありません。デプロイメントは、余った供給を下流へ押し出す配分に対応していません。
 
 比較の過程で見つかった既存機能の不具合は修正しました（[4章](#4-修正した不具合)）。
@@ -81,7 +81,7 @@ MILP は計算を速くするため、生産量などに理論上の上限を設
 | # | SAP SNP オプティマイザ | 判定 | scm-lp-optimizer | 出典 |
 | :--- | :--- | :---: | :--- | :--- |
 | [A1](https://github.com/iida-masashi/scm-lp-optimizer/issues/3) | 供給元をコストで選ぶ | 一部 | `dynamic_sourcing: true`（品目ごとには `sourcing_mode`）で LP が費用から選ぶ。既定では求解前に「リードタイムが短い順、次に輸送費が安い順」で1経路に絞り（`builder.rs` の `build_transport_graph`）、より安い経路があれば警告 `cheaper_route_not_used` を返す。LT1・単価50 と LT2・単価0.5 の比較では、既定は全量 310 を高い経路で輸送し、`true` では 250 を安い経路に回した | [Source Determination (Optimizer)][sap-09] |
-| [A2](https://github.com/iida-masashi/scm-lp-optimizer/issues/4) | 複数の PPM/PDS（製法）から選ぶ | なし | 拠点×品目に製法は1つ。代替ラインは選べるが、代替 BOM は選べない | [Source Determination (Optimizer)][sap-09] |
+| [A2](https://github.com/iida-masashi/scm-lp-optimizer/issues/4) | 複数の PPM/PDS（製法）から選ぶ | 対応 | `recipes` と `bom.recipe_id` で、部材・ライン・費用・ロットの違う製法を登録する。リードタイムは全製法で共通、製法ごとの割合指定はない | [Source Determination (Optimizer)][sap-09] |
 | A3 | 代替資源 | 対応 | `line_eligibility`（効率差を考慮、`capacity.rs` の `add_alt_line_vars`） | [Optimization-Based Planning][sap-01] |
 | [A4](https://github.com/iida-masashi/scm-lp-optimizer/issues/5) | 輸送能力 | 対応 | `transport_capacities`。区間と週ごとに、複数品目の合計を単位換算して制限する（`limits/read.rs`） | [Optimization-Based Planning][sap-01] |
 | [A5](https://github.com/iida-masashi/scm-lp-optimizer/issues/6) | 荷役の能力とコスト | 対応 | `handling_capacities` で入庫と出庫の合計を週別に制限し、拠点の `inbound_handling_cost` と `outbound_handling_cost` を費用に含める。生産の入庫は数えない | [Optimization-Based Planning][sap-01] |
@@ -177,7 +177,7 @@ MILP は計算を速くするため、生産量などに理論上の上限を設
 
 | 順 | 項目 | 理由 | 変更の方向 |
 | :---: | :--- | :--- | :--- |
-| 1 | A2 代替製法、C7 段取りの順序 | 業種によっては必須 | 対象業務を決めてから着手する |
+| 1 | C7 段取りの順序 | 業種によっては必須 | 対象業務を決めてから着手する |
 | 2 | E3 集約、E4 日次、E5 並列処理 | 規模や計画サイクルが決まらないと効果が分からない | 実データで計算時間を測ってから判断する |
 | 3 | C12 コストの自動生成、E8 デプロイメントのプッシュ配分、E9 PP/DS との連携 | 運用のしかたで必要な形が変わる | 計画業務の手順と連携先を決めてから着手する |
 

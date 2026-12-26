@@ -89,6 +89,9 @@ function renderDetailSection() {
       (r.demand_fulfillment || []).map(d => [d.location, d.sku, d.week_start, d.demand_class === 'UNCLASSIFIED' ? '区分なし' : d.demand_class,
         d.above_qty, d.demand_qty, d.delivered_qty, d.shortage_qty, d.lost_qty]),
       '繰り越す品目の「未納」は、その週末に残っている受注残です。')
+    + detailTable('追加の製法による生産', [['拠点', L], ['品目', L], ['製法', L], ['ライン', L], ['完成週', L], ['数量']],
+      (r.recipe_production || []).map(p => [p.location, p.sku, p.recipe_id, p.line_id || '-', p.week_start, p.qty]),
+      '品目の生産量のうち、ここに無い分は標準の製法で作ります。')
     + detailTable('荷役量', [['拠点', L], ['週', L], ['入庫'], ['出庫'], ['合計'], ['能力']],
       (r.handling_loads || []).map(h => [h.location, h.week_start, h.inbound, h.outbound, Math.round((h.inbound + h.outbound) * 100) / 100,
         h.max_capacity === null || h.max_capacity === undefined ? '-' : h.max_capacity]))
@@ -228,7 +231,7 @@ function renderLineUtilizationSection() {
       ? '<span class="badge badge-red">ボトルネック上限</span>'
       : (r.utilization_pct >= 80 ? '<span class="badge badge-amber">高負荷</span>' : '<span class="badge badge-green">適正</span>');
     const breakdownStr = (r.sku_breakdown || [])
-      .map(b => `<span class="badge badge-blue" style="cursor:pointer; margin-right:4px;" onclick="jumpToSkuPsi('${r.location}','${b.sku}')">${b.sku}: ${b.production_qty}個 (${b.used_hours}h)${b.alternate ? ' 代替ライン' : ''}${b.setup_start ? ' 段取り開始' : ''}</span>`)
+      .map(b => `<span class="badge badge-blue" style="cursor:pointer; margin-right:4px;" onclick="jumpToSkuPsi('${r.location}','${b.sku}')">${b.sku}${b.recipe_id ? ` [製法 ${escapeHtml(b.recipe_id)}]` : ''}: ${b.production_qty}個 (${b.used_hours}h)${b.alternate ? ' 代替ライン' : ''}${b.setup_start ? ' 段取り開始' : ''}</span>`)
       .join('');
     tbl += `<tr class="${isCrit ? 'row-critical' : ''}">
       <td class="left"><b>${r.location}</b></td>

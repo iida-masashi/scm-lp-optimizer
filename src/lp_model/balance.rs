@@ -48,9 +48,9 @@ pub(super) fn build_inventory_balance_rows(model: &LpModel, use_network_design: 
             coeff_map.insert(var_idx(p, t, SLOT_I, t_len), -1.0);
 
             for (parent_p, t_parent, bom_qty) in model.bom_draws(p, t) {
-                *coeff_map
-                    .entry(var_idx(parent_p, t_parent, SLOT_P, t_len))
-                    .or_insert(0.0) -= bom_qty;
+                for (col, v) in model.maker_terms(parent_p, t_parent) {
+                    *coeff_map.entry(col).or_insert(0.0) -= bom_qty * v;
+                }
             }
             for (dst_p, t_downstream, mult) in model.transport_draws(p, t) {
                 if use_network_design && !model.quota_dsts.contains(&dst_p) {

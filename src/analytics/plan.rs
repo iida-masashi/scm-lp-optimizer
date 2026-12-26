@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use crate::lp_model::freeze::receipt_is_fixed;
 use crate::lp_model::{var_idx, FormulatedLp, LpModel, SLOT_I, SLOT_U};
-use crate::postprocess::{bom_out_qty, transport_out_qty, Lanes, PairWeekKey, PostprocessOutput, Runs};
+use crate::postprocess::{made, bom_out_qty, transport_out_qty, Lanes, PairWeekKey, PostprocessOutput, Runs};
 
 use super::round2;
 
@@ -115,14 +115,14 @@ impl<'a> PlanView<'a> {
     /// What cells that are planned draw on supplier `p` in week `t`.
     fn scope_draws(&self, p: usize, t: usize) -> f64 {
         let model = self.model;
-        let planned = |parent: usize, tp: usize| !model.protected_p.contains(&(parent, tp));
-        let made = |parent: usize, tp: usize| Self::qty(self.prod_raw, parent, tp) as f64;
+        let planned = |parent: usize, tp: usize| !model.production_is_firm(parent, tp);
+        let made = |parent: usize, tp: usize| made(model, self.prod_raw, parent, tp) as f64;
         let components: f64 =
             model.bom_draws(p, t).into_iter().filter(|d| planned(d.0, d.1)).map(|(parent, tp, qty)| qty * made(parent, tp)).sum();
         let per_run: f64 = model
             .bom_fixed_draws(p, t)
             .into_iter()
-            .filter(|d| planned(d.0, d.1) && self.runs.starts(self.prod_raw, d.0, d.1))
+            .filter(|d| planned(d.0, d.1) && self.runs.starts(model, self.prod_raw, d.0, d.1))
             .map(|d| d.2)
             .sum();
         let shipped: f64 = self

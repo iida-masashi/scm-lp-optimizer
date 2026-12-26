@@ -24,6 +24,7 @@ use super::freeze;
 use super::logistics;
 use super::options::{self, ItemOptions};
 use super::periods;
+use super::recipes;
 use super::soft::{self, SoftLimits};
 use super::shelf_life;
 use super::sourcing;
@@ -182,6 +183,7 @@ pub fn build_lp_model(req: &OptimizeRequestPayload) -> Result<Option<LpModel>, O
         ghost_pairs,
         projected_expiries,
         alt_line_edges,
+        recipes: Default::default(),
         dynamic_transport_edges: tr.dynamic_edges,
         firm_purchase: HashMap::new(),
         firm_purchase_rhs: HashMap::new(),
@@ -209,6 +211,7 @@ fn validate(req: &OptimizeRequestPayload) -> Result<(), OptimizerError> {
     logistics::validate(req)?;
     sourcing::validate(req)?;
     periods::validate(req)?;
+    recipes::validate(req)?;
     tiers::validate(req)?;
     shelf_life::validate(req)?;
     substitution::validate(req)?;
@@ -286,6 +289,7 @@ fn apply_settings(model: &mut LpModel, req: &OptimizeRequestPayload, need: &[Vec
     model.protected_r = firm.protected_r;
     model.protected_e = firm.protected_e;
     model.has_firm_cells = firm.has_firm_cells;
+    recipes::apply(model, req)?;
     let without_bom = periods::missing_bom_warnings(model);
     model.warnings.extend(without_bom);
     freeze::set_need(model);
@@ -391,7 +395,7 @@ fn build_pairs_and_ghosts(
             ghost_needed.insert((r.from_location.clone(), r.sku.clone()));
         }
     }
-    for r in &lookups.bom_list {
+    for r in lookups.bom_list.iter().chain(lookups.recipe_bom.iter().map(|b| &b.row)) {
         if facts_pairs.contains(&(r.target_location.clone(), r.parent_sku.clone())) {
             ghost_needed.insert((r.source_location.clone(), r.child_sku.clone()));
         }

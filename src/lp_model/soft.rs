@@ -290,7 +290,7 @@ fn prebuild_limits(model: &LpModel, p: usize, weeks: i64, need: &[f64], lookback
             let node = &model.all_pairs[p];
             let mut own: f64 = 0.0;
             if node.can_produce {
-                own = own.max(over(model.run_lots(p, t)));
+                own = model.makers(p).map(|m| over(model.run_lots(m, t))).fold(own, f64::max);
             }
             if node.can_procure {
                 own = own.max(over(model.procurement_lots(p, t)));
@@ -299,6 +299,7 @@ fn prebuild_limits(model: &LpModel, p: usize, weeks: i64, need: &[f64], lookback
             let shipped: f64 = model.edge_index.from[p].iter().map(|&e| over(model.route_lots(e, t))).sum();
             let parents = model.bom_consumers.get(&p).into_iter().flatten();
             let consumed: f64 = parents.map(|&(parent, qty, _)| qty * over(model.run_lots(parent, t))).sum();
+            let consumed = consumed + model.recipe_uses(p).map(|(m, qty, _)| qty * over(model.run_lots(m, t))).sum::<f64>();
             left = (left + firm_receipts(model, p, t) - if replaced { 0.0 } else { model.demand[p][t] }).max(0.0);
             (ahead[t] + model.target_inv[p][t] + own + shipped + consumed).max(left)
         })

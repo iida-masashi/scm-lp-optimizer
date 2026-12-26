@@ -6,10 +6,11 @@ use std::collections::HashMap;
 use crate::lookups::round_down_to_lot;
 use crate::lp_model::limits::SharedLimit;
 use crate::lp_model::logistics::{Handling, VehicleLane};
-use crate::lp_model::{var_idx, FormulatedLp, LpModel, SLOT_E, SLOT_P, SLOT_R, SLOT_U};
+use crate::lp_model::{var_idx, FormulatedLp, LpModel, SLOT_E, SLOT_R, SLOT_U};
 use crate::schema::ModelWarning;
 
 use super::lanes::{Lanes, LegKind};
+use super::makers::{made, set_made};
 use super::{bom_out_qty, clip_transport_to_supply, transport_out_qty, PairWeekKey, Runs};
 
 /// Integer plan being cut, plus the LP solution it was rounded from.
@@ -49,6 +50,7 @@ pub(super) fn planned_vehicles(x: &[f64], lp: Option<&FormulatedLp>, model: &LpM
 /// One quantity that can be cut on its own, in whole lots.
 #[derive(Clone, Copy)]
 enum Cell {
+    /// `(maker, week)`.
     Production(usize, usize),
     /// All transport arrivals of a destination without lanes.
     Arrival(usize, usize),
@@ -101,7 +103,7 @@ impl Plan<'_> {
     fn qty(&self, cell: Cell) -> i64 {
         let get = |m: &HashMap<PairWeekKey, i64>, k| m.get(&k).copied().unwrap_or(0);
         match cell {
-            Cell::Production(p, t) => get(self.prod_raw, (p, t)),
+            Cell::Production(m, t) => made(self.model, self.prod_raw, m, t),
             Cell::Arrival(p, t) => get(self.ship_out, (p, t)),
             Cell::Lane(e, t) => get(&self.lanes.ship, (e, t)),
             Cell::Order(p, te) => get(self.release_out, (p, te)),
@@ -112,7 +114,7 @@ impl Plan<'_> {
     fn excess(&self, cell: Cell) -> f64 {
         let lp = |p, t, slot| self.model.plan_value(self.x[var_idx(p, t, slot, self.model.t_len)]);
         let planned = match cell {
-            Cell::Production(p, t) => lp(p, t, SLOT_P),
+            Cell::Production(m, t) => self.model.maker_value(self.x, m, t),
             Cell::Arrival(p, t) => lp(p, t, SLOT_R),
             Cell::Lane(e, t) => self.lanes.lp_flow(e, t, self.x, self.model),
             Cell::Order(p, te) => lp(p, te, SLOT_E),
@@ -137,7 +139,7 @@ impl Plan<'_> {
         let cut = qty - keep;
         let sub = |map: &mut HashMap<PairWeekKey, i64>, k| *map.entry(k).or_insert(0) -= cut;
         match cell {
-            Cell::Production(p, t) => sub(self.prod_raw, (p, t)),
+            Cell::Production(p, t) => set_made(m, self.prod_raw, p, t, keep),
             Cell::Arrival(p, t) => {
                 sub(self.ship_out, (p, t));
                 sub(self.replen_out, (p, t));
@@ -200,8 +202,14 @@ impl Plan<'_> {
     fn cut_single_limits(&mut self) {
         let m = self.model;
         for (&(p, t), &max) in &m.limits.production {
-            if !m.protected_p.contains(&(p, t)) {
+            if m.protected_p.contains(&(p, t)) {
+                continue;
+            }
+            if m.recipes_of(p).is_empty() {
                 self.lower_to(Cell::Production(p, t), max);
+            } else {
+                let over = self.prod_raw.get(&(p, t)).copied().unwrap_or(0) as f64 - max;
+                self.cut_together(m.makers(p).map(|maker| (Cell::Production(maker, t), 1.0)).collect(), over);
             }
         }
         for (&(p, te), &max) in &m.limits.order {
@@ -296,7 +304,7 @@ impl Plan<'_> {
         let m = self.model;
         let mut cells = Vec::new();
         if !m.protected_p.contains(&(p, t)) {
-            cells.push(Cell::Production(p, t));
+            cells.extend(m.makers(p).map(|maker| Cell::Production(maker, t)));
         }
         if !self.arrival_is_firm(p, t) {
             if self.lanes.lane_dsts.contains(&p) {

@@ -94,15 +94,16 @@ pub(super) fn plan_columns(model: &LpModel, lp: &FormulatedLp, x: &[f64], post: 
     let t_len = model.t_len;
     let mut production = vec![0.0; lp.num_vars];
     for (&(p, t), &q) in &post.prod_raw {
-        production[var_idx(p, t, SLOT_P, t_len)] = q as f64;
+        let col = if p < model.n { var_idx(p, t, SLOT_P, t_len) } else { model.recipe_col(p, t) };
+        production[col] = q as f64;
     }
     if let Some(base) = lp.pa_base {
         for (e, edge) in model.alt_line_edges.iter().enumerate() {
             for t in 0..t_len {
-                let made = var_idx(edge.p, t, SLOT_P, t_len);
-                if x[made] > model.zero_tol {
+                let solved = standard(model, x, edge.p, t);
+                if solved > model.zero_tol {
                     let col = base + e * t_len + t;
-                    production[col] = x[col] * (production[made] / x[made]).min(1.0);
+                    production[col] = x[col] * (standard(model, &production, edge.p, t) / solved).min(1.0);
                 }
             }
         }
@@ -124,13 +125,17 @@ pub fn alternate_production(model: &LpModel, lp: &FormulatedLp, x: &[f64], post:
         .collect()
 }
 
+/// What the standard recipe of `p` makes, given the values of the columns.
+fn standard(model: &LpModel, values: &[f64], p: usize, t: usize) -> f64 {
+    model.maker_terms(p, t).into_iter().map(|(col, v)| v * values[col]).sum()
+}
+
 /// `production` with the setup binaries that it needs.
 fn with_setups(model: &LpModel, lp: &FormulatedLp, post: &PostprocessOutput, production: &[f64]) -> Vec<f64> {
     let t_len = model.t_len;
     let mut out = production.to_vec();
-    let made = |p: usize, t: usize| production[var_idx(p, t, SLOT_P, t_len)];
     for &(p, t, col) in &lp.setup_cols {
-        out[col] = post.runs.starts(&post.prod_raw, p, t) as i32 as f64;
+        out[col] = post.runs.starts(model, &post.prod_raw, p, t) as i32 as f64;
     }
     let on_line = |e: usize, t: usize| lp.pa_base.map_or(0.0, |base| production[base + e * t_len + t]);
     for s in &lp.line_setups {
@@ -138,7 +143,7 @@ fn with_setups(model: &LpModel, lp: &FormulatedLp, post: &PostprocessOutput, pro
             Some(e) => on_line(e, s.t),
             None => {
                 let edges = model.alt_line_edges.iter().enumerate().filter(|(_, e)| e.p == s.p);
-                made(s.p, s.t) - edges.map(|(e, _)| on_line(e, s.t)).sum::<f64>()
+                standard(model, production, s.p, s.t) - edges.map(|(e, _)| on_line(e, s.t)).sum::<f64>()
             }
         };
         out[s.col] = (qty > model.zero_tol) as i32 as f64;
@@ -177,7 +182,7 @@ fn move_overload(model: &LpModel, lp: &FormulatedLp, x: &[f64], plan: &mut PlanC
                 continue;
             }
             let moved: f64 = siblings.iter().map(|&i| plan.production[base + i * t_len + t]).sum();
-            let on_primary = plan.production[var_idx(edge.p, t, SLOT_P, t_len)] - moved;
+            let on_primary = standard(model, &plan.production, edge.p, t) - moved;
             let qty = (over / frees).min(on_primary).min(room(plan, &to, to_row) / takes).max(0.0);
             plan.production[col] += qty;
             plan.with_setups[col] += qty;
