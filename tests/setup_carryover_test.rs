@@ -37,6 +37,17 @@ fn solvers_without_setups_warn_and_wrong_input_is_rejected() {
 
     v["config"]["legacy_openscm_parity"] = json!(true);
     assert!(try_run(&v).unwrap_err().contains("legacy_openscm_parity"));
+
+    // The item of the start needs a line that keeps its setup.
+    let mut v = case(&[("A", &[20.0, 20.0])]);
+    v["config"]["solver"] = json!("lp");
+    v["lines"][0]["setup_item"] = json!("A");
+    assert!(try_run(&v).is_ok());
+    v["lines"][0]["setup_carryover"] = json!(false);
+    let e = try_run(&v).unwrap_err();
+    assert!(e.contains("lines.setup_item") && e.contains("P/L"), "{e}");
+    v["lines"][0]["setup_item"] = json!(" ");
+    assert!(try_run(&v).is_ok(), "an empty cell of a table");
 }
 
 #[cfg(feature = "highs")]
@@ -82,11 +93,12 @@ mod milp {
     fn check_line(v: &Value, r: &OptimizeResponsePayload, items: &[(&str, f64, f64, f64)], weeks: usize) {
         let plan: Vec<_> = items.iter().map(|i| (made(r, i.0), starts(r, i.0))).collect();
         let at = || format!("{v}{}\n{plan:?}", brief(r));
-        // The item the line is set up for, and what its run has made.
-        let mut state: Option<(usize, f64)> = None;
-        let finished = |state: Option<(usize, f64)>| {
-            if let Some((i, q)) = state {
-                assert!(q > 0.0 && q >= items[i].2 && q % items[i].3 == 0.0, "run of {} makes {q}: {}", items[i].0, at());
+        // The item the line is set up for, what its run has made, and the least it has to make.
+        let least = |i: usize| items[i].2.max(1.0);
+        let mut state: Option<(usize, f64, f64)> = items.iter().position(|i| v["lines"][0]["setup_item"] == i.0).map(|i| (i, 0.0, 0.0));
+        let finished = |state: Option<(usize, f64, f64)>| {
+            if let Some((i, q, least)) = state {
+                assert!(q >= least && q % items[i].3 == 0.0, "run of {} makes {q}: {}", items[i].0, at());
             }
         };
         for (t, u) in r.line_utilizations.iter().filter(|u| u.line_id == "L").enumerate().take(weeks) {
@@ -100,7 +112,7 @@ mod milp {
             }
             if let Some(&i) = new.first() {
                 finished(state);
-                state = Some((i, plan[i].0[t]));
+                state = Some((i, plan[i].0[t], least(i)));
             }
         }
         finished(state);
@@ -121,6 +133,63 @@ mod milp {
         assert_eq!(setup_cost(&off), (200.0, 200.0));
         assert_eq!(starts(&off, "A"), [false, false], "only reported with the setting");
         assert!(!serde_json::to_string(&off).unwrap().contains("setup_start"));
+    }
+
+    #[test]
+    fn the_item_set_up_at_the_start_needs_no_setup() {
+        let mut v = case(&[("A", &[40.0, 40.0, 0.0]), ("B", &[0.0, 0.0, 36.0])]);
+        v["bom"][0]["fixed_quantity"] = json!(7);
+        (0..2).for_each(|i| item(&mut v, i, "setup_time_hours", json!(4)));
+        v["lines"][0]["setup_item"] = json!("A");
+        let resp = run(&v);
+        assert_eq!((made(&resp, "A"), starts(&resp, "A")), (vec![40.0, 40.0, 0.0], vec![false; 3]));
+        assert_eq!((made(&resp, "B"), starts(&resp, "B")), (vec![0.0, 0.0, 36.0], vec![false, false, true]));
+        assert_eq!(setup_cost(&resp), (100.0, 100.0));
+        assert_eq!(weekly(&resp, "P", "R", |r| r.bom_demand_qty), [40.0, 40.0, 36.0], "no fixed material either");
+        same_cost(&resp);
+
+        // Without it, the first week loses the time of a setup.
+        v["lines"][0]["setup_item"] = json!(null);
+        let resp = run(&v);
+        assert_eq!((made(&resp, "A")[0], setup_cost(&resp)), (36.0, (200.0, 200.0)));
+
+        // The setup of another item ends the state.
+        let mut v = case(&[("A", &[0.0, 20.0]), ("B", &[40.0, 0.0])]);
+        v["lines"][0]["setup_item"] = json!("A");
+        let resp = run(&v);
+        assert_eq!((starts(&resp, "A"), starts(&resp, "B")), (vec![false, true], vec![true, false]));
+    }
+
+    #[test]
+    fn the_run_of_the_start_has_lots_but_no_minimum() {
+        // What it has made before the horizon is not known.
+        let mut v = case(&[("A", &[10.0, 0.0]), ("B", &[0.0, 40.0])]);
+        item(&mut v, 0, "min_production_qty", json!(30));
+        item(&mut v, 0, "production_lot_size", json!(5));
+        assert_eq!(made(&run(&v), "A"), [30.0, 0.0]);
+        v["lines"][0]["setup_item"] = json!("A");
+        assert_eq!(made(&run(&v), "A"), [10.0, 0.0]);
+        // Nor does it have to make anything.
+        v["facts"][2]["sales_qty"] = json!(0);
+        assert_eq!((&v["facts"][2]["sku"], &v["facts"][2]["week_start"]), (&json!("A"), &json!(W[0])));
+        assert_eq!(made(&run(&v), "A"), [0.0, 0.0]);
+        // A later run of the item has its minimum again.
+        let mut v = case(&[("A", &[10.0, 0.0, 10.0]), ("B", &[0.0, 40.0, 0.0])]);
+        v["config"]["holding_cost"] = json!(20);
+        item(&mut v, 0, "min_production_qty", json!(15));
+        v["lines"][0]["setup_item"] = json!("A");
+        assert_eq!(made(&run(&v), "A"), [10.0, 0.0, 15.0]);
+    }
+
+    #[test]
+    fn a_setup_item_that_the_line_does_not_make_is_reported() {
+        let mut v = case(&[("A", &[20.0, 20.0])]);
+        let without = run(&v);
+        v["lines"][0]["setup_item"] = json!("R");
+        let resp = run(&v);
+        let hits: Vec<_> = resp.warnings.iter().filter(|w| w.code == "setup_item_not_on_line").collect();
+        assert!(hits.len() == 1 && hits[0].location.as_deref() == Some("P") && hits[0].sku.as_deref() == Some("R"), "{hits:?}");
+        assert_eq!((made(&resp, "A"), setup_cost(&resp)), (made(&without, "A"), setup_cost(&without)));
     }
 
     #[test]
@@ -390,6 +459,9 @@ mod milp {
             if is_firm {
                 committed.iter().for_each(|&(sku, q)| firm(&mut v, sku, 1, q));
             }
+            if below(3) == 0 {
+                v["lines"][0]["setup_item"] = json!(["A", "B", "C"][below(3) as usize]);
+            }
             v["config"]["milp_relative_gap"] = json!(0.001);
             let resp = run(&v);
             let at = || format!("{seed}: {v}{}", brief(&resp));
@@ -436,13 +508,15 @@ mod milp {
     }
 
     /// Least cost over all plans in whole units, week by week over `(item the line is set up for and what
-    /// its run has made, stock)`.
-    fn best_cost(items: &[Item], cap: &[i64; 4], holding: i64, shortage: i64) -> i64 {
-        type State = (Option<(usize, i64)>, Vec<i64>);
-        let done = |run: Option<(usize, i64)>| run.is_none_or(|(i, q)| q >= items[i].min.max(1) && q % items[i].lot == 0);
-        let mut best: HashMap<State, i64> = HashMap::from([((None, vec![0; items.len()]), 0)]);
+    /// its run has made, stock)`. The run of the item `set_up` at the start has no minimum.
+    fn best_cost(items: &[Item], set_up: Option<usize>, cap: &[i64; 4], holding: i64, shortage: i64) -> i64 {
+        /// Item, quantity made and least quantity.
+        type Run = Option<(usize, i64, i64)>;
+        let done = |run: Run| run.is_none_or(|(i, q, least)| q >= least && q % items[i].lot == 0);
+        let start: Run = set_up.map(|i| (i, 0, 0));
+        let mut best: HashMap<(Run, Vec<i64>), i64> = HashMap::from([((start, vec![0; items.len()]), 0)]);
         for (t, &cap) in cap.iter().enumerate() {
-            let mut next: HashMap<State, i64> = HashMap::new();
+            let mut next: HashMap<(Run, Vec<i64>), i64> = HashMap::new();
             for ((run, stock), cost) in &best {
                 for new in std::iter::once(None).chain((0..items.len()).map(Some)) {
                     if new.is_some() && new == run.map(|r| r.0) {
@@ -451,7 +525,7 @@ mod milp {
                     let left = cap - new.map_or(0, |i| items[i].setup_time);
                     for first in 0..=(if run.is_some() { left } else { left.min(0) }) {
                         for second in 0..=(if new.is_some() { left - first } else { 0 }) {
-                            let old = run.map(|(i, q)| (i, q + first));
+                            let old = run.map(|(i, q, least)| (i, q + first, least));
                             if new.is_some() && !done(old) {
                                 continue;
                             }
@@ -464,7 +538,7 @@ mod milp {
                                 cost += if net < 0 { -net * shortage } else { net * holding };
                                 *s = net.max(0);
                             }
-                            let now = new.map(|i| (i, second)).or(old);
+                            let now = new.map(|i| (i, second, items[i].min.max(1))).or(old);
                             for after in [now, None] {
                                 if after.is_some() || done(now) {
                                     let c = next.entry((after, stock.clone())).or_insert(i64::MAX);
@@ -503,6 +577,7 @@ mod milp {
                 .collect();
             let cap = [0; 4].map(|_: i64| top - below(3) * (below(3) == 0) as i64);
             let (holding, shortage) = (1 + below(3), 20);
+            let set_up = (seed % 2 == 0).then(|| below(n as u64) as usize);
             let skus = ["A", "B", "C"];
             let demand: Vec<Vec<f64>> = items.iter().map(|i| i.demand.map(|d| d as f64).to_vec()).collect();
             let mut v = case(&skus.iter().zip(&demand).map(|(s, d)| (*s, &d[..])).collect::<Vec<_>>());
@@ -511,6 +586,7 @@ mod milp {
             v["config"]["production_cost"] = json!(0);
             v["lines"][0]["max_capacity"] = json!(top);
             v["lines"][0]["available_hours_per_week"] = json!(top);
+            v["lines"][0]["setup_item"] = json!(set_up.map(|i| skus[i]));
             v["capacity_overrides"] = cap.iter().zip(W).map(|(c, w)| json!({"location": "P", "line_id": "L", "week_start": w, "max_capacity": c})).collect();
             for (i, x) in items.iter().enumerate() {
                 item(&mut v, i, "setup_cost", json!(x.setup_cost));
@@ -525,7 +601,7 @@ mod milp {
             let rules: Vec<_> = items.iter().zip(skus).map(|(i, s)| (s, i.setup_time as f64, i.min as f64, i.lot as f64)).collect();
             check_line(&v, &resp, &rules, 4);
             same_cost(&resp);
-            let (best, found) = (best_cost(&items, &cap, holding, shortage), resp.cost_summary.as_ref().unwrap().final_plan.total);
+            let (best, found) = (best_cost(&items, set_up, &cap, holding, shortage), resp.cost_summary.as_ref().unwrap().final_plan.total);
             assert!((found - best as f64).abs() < 0.01, "{seed}: {found} instead of {best} for {v}{}", brief(&resp));
             for r in &rules {
                 let (q, s) = (made(&resp, r.0), starts(&resp, r.0));
@@ -556,6 +632,9 @@ mod milp {
                         item(&mut v, item_no, "min_production_qty", json!(12));
                         item(&mut v, item_no, "production_lot_size", json!(4));
                     }
+                }
+                if i == 2 {
+                    v["lines"][0]["setup_item"] = json!("B");
                 }
                 let whole = run(&v);
                 v["config"]["time_decomposition"] = json!({"window_weeks": 3, "fixed_weeks": 1 + i % 2});

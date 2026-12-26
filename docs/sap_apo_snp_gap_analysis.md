@@ -4,7 +4,7 @@
 
 `scm-lp-optimizer` は、多段階の在庫収支、BOM、リードタイム、ライン能力、保管能力、安全在庫、欠品コスト、生産ロットと段取りを扱えます。SNP オプティマイザの中核にあたる部分は備わっています。
 
-需要の優先順位、供給元の配分、荷役と輸送手段、期間別の条件、有効期限、製品の後継、部分計画にも対応しています。比較した50項目の内訳は、対応 36、一部 9、なし 5 です。
+需要の優先順位、供給元の配分、荷役と輸送手段、期間別の条件、有効期限、製品の後継、部分計画にも対応しています。比較した50項目の内訳は、対応 36、一部 10、なし 4 です。
 
 残る不足は次の2つに集中しています。
 
@@ -149,7 +149,7 @@ MILP は計算を速くするため、生産量などに理論上の上限を設
 | [E6](https://github.com/iida-masashi/scm-lp-optimizer/issues/41) | 総コストと内訳 | 対応 | `cost_summary`。ソルバーの解と最終計画の両方の内訳を出力する | [Resulting Costs of Optimization][sap-16] |
 | [E7](https://github.com/iida-masashi/scm-lp-optimizer/issues/42) | 未納・安全在庫不足の原因説明と対策案 | 一部 | 確定期間、ライン、リードタイム、部材、調達能力、輸送能力、荷役、数量の上限、休業週と、欠品ペナルティが供給コストより低いことを原因として示し、対策案も出す。ペナルティが低いことの判定は、安全在庫の不足には行わない | [Explanation of the Optimization Results][sap-17] |
 | [E8](https://github.com/iida-masashi/scm-lp-optimizer/issues/43) | デプロイメントの最適化（確定した供給の再配分） | 一部 | `plan_mode: deployment` で生産と調達を固定し、輸送だけを計画する。不足時の分け方は、費用、需要に比例、拠点の優先順位から選ぶ。余った供給を下流へ押し出す配分（プッシュ配分）と、配分比率・目標在庫による分け方はない | [Running Deployment Optimization][sap-13] |
-| [E9](https://github.com/iida-masashi/scm-lp-optimizer/issues/44) | PP/DS との連携（段取り状態、能力予約、ブロック計画） | なし | 取り込めるのは確定数量と入荷予定だけ | [Lot Size Planning][sap-03]、[Sequence-Dependent Lot-Size Planning][sap-05]、[Prioritization of Customer Demands and Demands with High Volume][sap-10] |
+| [E9](https://github.com/iida-masashi/scm-lp-optimizer/issues/44) | PP/DS との連携（段取り状態、能力予約、ブロック計画） | 一部 | 期首の段取り品目（`lines.setup_item`、MILP のみ）、確定数量、入荷予定を取り込める。予約済みの能力は `capacity_overrides` で差し引く。ブロック計画と、能力予約の出力はない | [Lot Size Planning][sap-03]、[Sequence-Dependent Lot-Size Planning][sap-05]、[Prioritization of Customer Demands and Demands with High Volume][sap-10] |
 
 ### 5.6 本ツールが補っている点
 

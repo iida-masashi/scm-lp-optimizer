@@ -3,6 +3,8 @@
 
 use crate::schema::{ModelWarning, OptimizeRequestPayload, OptimizerError};
 
+use super::carryover::setup_item;
+
 /// Number of weeks, from the start of the horizon, in which each decision is discrete
 /// (`usize::MAX`: all). Later weeks are planned and returned without lots and setups.
 #[derive(Debug, Clone, Copy)]
@@ -59,6 +61,12 @@ pub fn validate(req: &OptimizeRequestPayload) -> Result<(), OptimizerError> {
     }
     if req.config.legacy_openscm_parity && req.lines.iter().any(|l| l.setup_carryover) {
         return err("legacy_openscm_parity では lines.setup_carryover を使えません。".into());
+    }
+    if let Some(l) = req.lines.iter().find(|l| setup_item(l).is_some() && !l.setup_carryover) {
+        return err(format!(
+            "lines.setup_item を指定するラインには setup_carryover: true を指定してください（{}/{}）。",
+            l.location, l.line_id
+        ));
     }
     let used = req.config.discrete_weeks != Default::default()
         || req.config.time_decomposition.is_some()

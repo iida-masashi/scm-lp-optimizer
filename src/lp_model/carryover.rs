@@ -11,12 +11,13 @@
 //!
 //! Firm quantities stay feasible: they need a setup state and pay its cost and material, but take no line
 //! time for it. A week with several firm items may start all of them (and then no other). They are not
-//! counted in the lots, and a run that contains one needs no minimum.
+//! counted in the lots, and a run that contains one needs no minimum. Neither does the run that goes on when the
+//! horizon starts (`lines.setup_item`).
 
 use std::collections::{HashMap, HashSet};
 
 use crate::milp::{overtime_ub, production_capacity_ub, setup_time_coeff};
-use crate::schema::{OptimizeRequestPayload, OptimizerError};
+use crate::schema::{ModelWarning, OptimizeRequestPayload, OptimizerError, ProductionLineRow};
 
 use super::discrete::is_milp;
 use super::lp::{CarryCols, FormulatedLp};
@@ -34,6 +35,8 @@ pub struct CarryLine {
     pub line: String,
     /// Items made on the line.
     pub pairs: Vec<usize>,
+    /// The one that the line is set up for when the horizon starts.
+    set_up: Option<usize>,
 }
 
 /// `(location, item)` made on a line with the setting.
@@ -51,6 +54,11 @@ pub(super) fn carried_items(req: &OptimizeRequestPayload) -> HashSet<(&str, &str
         .filter(|(_, line)| !line.is_empty())
         .collect();
     line_of.into_iter().filter(|(item, line)| lines.contains(&(item.0, *line))).map(|(item, _)| item).collect()
+}
+
+/// Item that the line is set up for when the horizon starts.
+pub(super) fn setup_item(line: &ProductionLineRow) -> Option<&str> {
+    line.setup_item.as_deref().map(str::trim).filter(|s| !s.is_empty())
 }
 
 /// Find the lines and their items. Runs before anything asks for the lots of a week.
@@ -73,8 +81,19 @@ pub(super) fn apply(model: &mut LpModel, req: &OptimizeRequestPayload) -> Result
                 e.location, e.sku, l.line_id
             )));
         }
+        let item = setup_item(l);
+        let set_up = pairs.iter().copied().find(|&p| Some(model.all_pairs[p].sku.as_str()) == item);
+        if let (Some(sku), None) = (item, set_up) {
+            model.warnings.push(ModelWarning {
+                code: "setup_item_not_on_line".to_string(),
+                location: Some(l.location.clone()),
+                sku: Some(sku.to_string()),
+                week: None,
+                message: format!("期首の段取り品目（setup_item）はライン {} で生産する品目にありません。どの品目にも最初の段取りを計上しました。", l.line_id),
+            });
+        }
         out.pairs.extend(&pairs);
-        out.lines.push(CarryLine { location: l.location.clone(), line: l.line_id.clone(), pairs });
+        out.lines.push(CarryLine { location: l.location.clone(), line: l.line_id.clone(), pairs, set_up });
     }
     model.carryover = out;
     Ok(())
@@ -109,11 +128,6 @@ pub fn supply_beyond_need(model: &LpModel, p: usize) -> f64 {
     lots as f64 + firm as f64
 }
 
-/// The item the line is set up for when the horizon starts: none is known.
-fn set_up_at_start(_model: &LpModel, _p: usize) -> bool {
-    false
-}
-
 /// A cell of an item on the line.
 #[derive(Clone, Copy, PartialEq)]
 enum Cell {
@@ -135,8 +149,8 @@ pub fn add_columns(model: &LpModel, lp: &mut FormulatedLp, horizon_ub: &[f64]) -
         let cells: Vec<Vec<Cell>> = line.pairs.iter().map(|&p| (0..weeks).map(|t| cell(model, lp, p, t)).collect()).collect();
         let first = lp.carryover.len();
         for (&p, cells) in line.pairs.iter().zip(&cells) {
-            let cols = add_states(model, lp, p, cells, weeks);
-            let ended = add_run(model, lp, &cols, cells, horizon_ub[p].max(1.0));
+            let cols = add_states(model, lp, p, cells, weeks, line.set_up == Some(p));
+            let ended = add_run(model, lp, &cols, cells, horizon_ub[p].max(1.0), line.set_up == Some(p));
             let made = (0..weeks).map(|t| (t, var_idx(p, t, SLOT_P, model.t_len)));
             let states = cols.start.iter().copied().enumerate().chain(cols.carried.iter().copied().enumerate());
             // Whether a run ends in a week depends on the state of the next one.
@@ -166,14 +180,14 @@ fn cell(model: &LpModel, lp: &FormulatedLp, p: usize, t: usize) -> Cell {
 }
 
 /// `Y` and `C` of one item, and `0 <= D <= 1`.
-fn add_states(model: &LpModel, lp: &mut FormulatedLp, p: usize, cells: &[Cell], weeks: usize) -> CarryCols {
+fn add_states(model: &LpModel, lp: &mut FormulatedLp, p: usize, cells: &[Cell], weeks: usize, set_up: bool) -> CarryCols {
     let cost = model.setup_cost(p) * lp.setup_weight;
     let start: Vec<usize> =
         cells.iter().map(|&c| lp.add_col(if c == Cell::Closed { 0.0 } else { 1.0 }, cost)).collect();
     // The state ends with the weeks that are planned with setups.
     let carried: Vec<usize> =
         (0..=weeks).map(|t| lp.add_col(if t == 0 || t == weeks { 0.0 } else { 1.0 }, 0.0)).collect();
-    if set_up_at_start(model, p) {
+    if set_up {
         lp.bounds[carried[0]] = (1.0, 1.0);
     }
     for t in 0..weeks {
@@ -187,7 +201,7 @@ fn add_states(model: &LpModel, lp: &mut FormulatedLp, p: usize, cells: &[Cell], 
 
 /// Production needs a setup state, and the quantity of a run its lots. Returns the integer columns
 /// with the week that a run ends in.
-fn add_run(model: &LpModel, lp: &mut FormulatedLp, cols: &CarryCols, cells: &[Cell], horizon_ub: f64) -> Vec<(usize, usize)> {
+fn add_run(model: &LpModel, lp: &mut FormulatedLp, cols: &CarryCols, cells: &[Cell], horizon_ub: f64, set_up: bool) -> Vec<(usize, usize)> {
     let p = cols.p;
     let weeks = cells.len();
     let made = |t: usize| var_idx(p, t, SLOT_P, model.t_len);
@@ -217,13 +231,15 @@ fn add_run(model: &LpModel, lp: &mut FormulatedLp, cols: &CarryCols, cells: &[Ce
     // Free quantity of the run that is still open at the end of the week before.
     let mut open: Option<usize> = None;
     let mut total: f64 = 0.0;
-    let mut firm: Option<usize> = None;
+    // First week in which a setup needs the minimum, once there is a run without: one with a firm quantity, or
+    // the one going on when the horizon starts, as what it has made before is not known.
+    let mut minimum_from = set_up.then_some(0);
     for t in 0..weeks {
         total += most[t];
         // Most a run can have made; firm quantities are not in it.
         let run = total.min(horizon_ub);
         if cells[t] == Cell::Firm {
-            firm = Some(t);
+            minimum_from = Some(t + 1);
         }
         let (min, lot) = lots(t);
         // Quantity of the run that ends this week: whole lots, else any.
@@ -243,10 +259,9 @@ fn add_run(model: &LpModel, lp: &mut FormulatedLp, cols: &CarryCols, cells: &[Ce
             terms.extend(extra.map(|s| (cols.start[s], min)));
             lp.add_ub_row(terms, if extra.is_some() { min } else { 0.0 });
         };
-        match firm {
+        match minimum_from {
             None => at_least(None),
-            // Only a run that started after the last firm quantity needs a minimum.
-            Some(f) => (f + 1..=t).for_each(|s| at_least(Some(s))),
+            Some(from) => (from..=t).for_each(|s| at_least(Some(s))),
         }
         let left = lp.add_col(run, 0.0);
         let mut terms = vec![(left, 1.0), (made(t), -1.0), (ended, unit)];

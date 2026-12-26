@@ -86,6 +86,7 @@ def build_payload(csv_dir: Path) -> dict[str, Any]:
                 "min_usage": parse_opt_float(r.get("min_usage")),
                 "min_usage_penalty": parse_opt_float(r.get("min_usage_penalty")),
                 "setup_carryover": bool(parse_opt_bool(r.get("setup_carryover"))),
+                "setup_item": (r.get("setup_item") or "").strip() or None,
             }
         )
 

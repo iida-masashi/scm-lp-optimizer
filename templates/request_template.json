@@ -84,7 +84,8 @@
       "max_overtime": null,
       "min_usage": null,
       "min_usage_penalty": null,
-      "setup_carryover": false
+      "setup_carryover": false,
+      "setup_item": null
     }
   ],
   "bom": [
