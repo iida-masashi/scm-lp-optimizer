@@ -69,100 +69,132 @@ fn triplets_to_csc(
 }
 
 fn infeasible(solver_message: &str) -> OptimizerError {
-    OptimizerError::SolverError {
-        message: "制約条件を同時に満たす実行可能解が存在しません（Capacity / Fence / 初期在庫の矛盾を確認してください）。".to_string(),
-        status: 2,
-        solver_message: solver_message.to_string(),
+    let message = "制約条件を同時に満たす実行可能解が存在しません（Capacity / Fence / 初期在庫の矛盾を確認してください）。";
+    solver_error(2, message, solver_message.to_string())
+}
+
+fn solver_error(status: i32, message: &str, solver_message: String) -> OptimizerError {
+    OptimizerError::SolverError { message: message.to_string(), status, solver_message }
+}
+
+/// The LP without the columns that have a single possible value: they move to the right-hand sides, and rows
+/// without any other column go.
+struct Reduced<'a> {
+    formulation: &'a FormulatedLp,
+    /// Number among the free columns; `None` for a fixed one.
+    column: Vec<Option<usize>>,
+    /// The free columns.
+    free: Vec<usize>,
+    triplets: Vec<(usize, usize, f64)>,
+    b: Vec<f64>,
+    n_eq: usize,
+    /// Row number per row of `formulation.ub_rows`, if it is left.
+    ub_row: Vec<Option<usize>>,
+}
+
+impl<'a> Reduced<'a> {
+    fn new(formulation: &'a FormulatedLp) -> Result<Self, OptimizerError> {
+        let mut column = vec![None; formulation.num_vars];
+        let mut free: Vec<usize> = Vec::new();
+        for (j, &(lb, ub)) in formulation.bounds.iter().enumerate() {
+            if (ub - lb).abs() >= 1e-12 || !lb.is_finite() {
+                column[j] = Some(free.len());
+                free.push(j);
+            }
+        }
+        let mut out = Self { formulation, column, free, triplets: Vec::new(), b: Vec::new(), n_eq: 0, ub_row: Vec::new() };
+        // 1. Equality constraints (ZeroConeT)
+        for row in &formulation.eq_rows {
+            out.add_row(row, true)?;
+        }
+        out.n_eq = out.b.len();
+        // 2. Inequality constraints (NonnegativeConeT)
+        for row in &formulation.ub_rows {
+            let number = out.add_row(row, false)?;
+            out.ub_row.push(number);
+        }
+        out.add_bounds();
+        Ok(out)
+    }
+
+    /// Adds a row and returns its number, or `None` for a row without a free column that holds.
+    fn add_row(&mut self, row: &SparseRow, equal: bool) -> Result<Option<usize>, OptimizerError> {
+        let i = self.b.len();
+        let before = self.triplets.len();
+        let mut rhs = row.rhs;
+        let mut largest = row.rhs.abs().max(1.0);
+        for &(j, v) in &row.terms {
+            match self.column[j] {
+                Some(col) => self.triplets.push((i, col, v)),
+                None => {
+                    let fixed = v * self.formulation.bounds[j].0;
+                    rhs -= fixed;
+                    largest = largest.max(fixed.abs());
+                }
+            }
+        }
+        if self.triplets.len() == before {
+            let tolerance = 1e-6 * largest;
+            let violated = rhs < -tolerance || (equal && rhs > tolerance);
+            return if violated { Err(infeasible("PrimalInfeasible")) } else { Ok(None) };
+        }
+        self.b.push(rhs);
+        Ok(Some(i))
+    }
+
+    fn add_bounds(&mut self) {
+        let bounds = &self.formulation.bounds;
+        // Variable lower bounds: x_j >= lb_j <=> -x_j + s = -lb_j, s >= 0
+        for (col, &j) in self.free.iter().enumerate().filter(|(_, &j)| bounds[j].0.is_finite()) {
+            self.triplets.push((self.b.len(), col, -1.0));
+            self.b.push(-bounds[j].0);
+        }
+        // Variable upper bounds: x_j <= ub_j <=> x_j + s = ub_j, s >= 0
+        for (col, &j) in self.free.iter().enumerate().filter(|(_, &j)| bounds[j].1.is_finite()) {
+            self.triplets.push((self.b.len(), col, 1.0));
+            self.b.push(bounds[j].1);
+        }
+    }
+
+    fn cones(&self) -> Vec<SupportedConeT<f64>> {
+        let n_ineq = self.b.len() - self.n_eq;
+        let mut cones = Vec::new();
+        if self.n_eq > 0 {
+            cones.push(SupportedConeT::ZeroConeT(self.n_eq));
+        }
+        if n_ineq > 0 {
+            cones.push(SupportedConeT::NonnegativeConeT(n_ineq));
+        }
+        cones
+    }
+
+    /// Values of all columns, given those of the free ones.
+    fn all_columns(&self, x: &[f64]) -> Vec<f64> {
+        let mut out: Vec<f64> = self.formulation.bounds.iter().map(|b| b.0).collect();
+        self.free.iter().zip(x).for_each(|(&j, &v)| out[j] = v);
+        out
+    }
+
+    /// Bottlenecks from the dual variables `z` of capacity/storage rows. Clarabel dual z >= 0 corresponds to
+    /// -marginals in SciPy HiGHS (d(Obj)/d(b_ub) = -z).
+    fn bottlenecks(&self, z: &[f64]) -> Vec<Bottleneck> {
+        let rows = self.formulation.ub_rows.iter().zip(&self.ub_row);
+        rows.filter_map(|(row, number)| {
+            let (description, marginal) = (row.bottleneck_desc.clone()?, -z[(*number)?]);
+            let marginal_value = (marginal * 10000.0).round() / 10000.0;
+            (marginal.abs() > 1e-4).then_some(Bottleneck { description, marginal_value })
+        })
+        .collect()
     }
 }
 
 /// Solve the formulated LP using Clarabel's interior-point solver.
 pub fn solve_lp_clarabel(formulation: &FormulatedLp) -> Result<SolveResult, OptimizerError> {
-    let n = formulation.num_vars;
+    let mut lp = Reduced::new(formulation)?;
+    let n = lp.free.len();
     if n == 0 {
-        return Ok(SolveResult::optimal(Vec::new(), Vec::new()));
+        return Ok(SolveResult::optimal(lp.all_columns(&[]), Vec::new()));
     }
-
-    // Columns with a single possible value move to the right-hand sides, and rows without any other go.
-    let mut column = vec![None; n];
-    let mut free: Vec<usize> = Vec::new();
-    for (j, &(lb, ub)) in formulation.bounds.iter().enumerate() {
-        if (ub - lb).abs() >= 1e-12 || !lb.is_finite() {
-            column[j] = Some(free.len());
-            free.push(j);
-        }
-    }
-    let value = |j: usize| formulation.bounds[j].0;
-
-    let mut triplets: Vec<(usize, usize, f64)> = Vec::new();
-    let mut b: Vec<f64> = Vec::new();
-    // Adds a row and returns its number, or `None` for a row without a free column that holds.
-    let mut add_row = |row: &SparseRow, equal: bool| -> Result<Option<usize>, OptimizerError> {
-        let i = b.len();
-        let before = triplets.len();
-        let mut rhs = row.rhs;
-        let mut largest = row.rhs.abs().max(1.0);
-        for &(j, v) in &row.terms {
-            match column[j] {
-                Some(col) => triplets.push((i, col, v)),
-                None => {
-                    rhs -= v * value(j);
-                    largest = largest.max((v * value(j)).abs());
-                }
-            }
-        }
-        if triplets.len() == before {
-            let tolerance = 1e-6 * largest;
-            let violated = rhs < -tolerance || (equal && rhs > tolerance);
-            return if violated { Err(infeasible("PrimalInfeasible")) } else { Ok(None) };
-        }
-        b.push(rhs);
-        Ok(Some(i))
-    };
-
-    // 1. Equality constraints (ZeroConeT)
-    let mut n_eq = 0usize;
-    for row in &formulation.eq_rows {
-        n_eq += usize::from(add_row(row, true)?.is_some());
-    }
-    // 2. Inequality constraints (NonnegativeConeT)
-    let mut ub_row = Vec::with_capacity(formulation.ub_rows.len());
-    for row in &formulation.ub_rows {
-        ub_row.push(add_row(row, false)?);
-    }
-    if free.is_empty() {
-        return Ok(SolveResult::optimal((0..n).map(value).collect(), Vec::new()));
-    }
-
-    // Variable lower bounds: x_j >= lb_j <=> -x_j + s = -lb_j, s >= 0
-    for (col, &j) in free.iter().enumerate() {
-        let lb = formulation.bounds[j].0;
-        if lb.is_finite() {
-            triplets.push((b.len(), col, -1.0));
-            b.push(-lb);
-        }
-    }
-    // Variable upper bounds: x_j <= ub_j <=> x_j + s = ub_j, s >= 0
-    for (col, &j) in free.iter().enumerate() {
-        let ub = formulation.bounds[j].1;
-        if ub.is_finite() {
-            triplets.push((b.len(), col, 1.0));
-            b.push(ub);
-        }
-    }
-    let n_ineq = b.len() - n_eq;
-    let m = b.len();
-    let p_mat = CscMatrix::<f64>::zeros((free.len(), free.len()));
-    let a_mat = triplets_to_csc(m, free.len(), triplets);
-
-    let mut cones = Vec::new();
-    if n_eq > 0 {
-        cones.push(SupportedConeT::ZeroConeT(n_eq));
-    }
-    if n_ineq > 0 {
-        cones.push(SupportedConeT::NonnegativeConeT(n_ineq));
-    }
-
     let settings = DefaultSettingsBuilder::default()
         .verbose(false)
         .max_step_fraction(0.99)
@@ -170,56 +202,24 @@ pub fn solve_lp_clarabel(formulation: &FormulatedLp) -> Result<SolveResult, Opti
         .tol_gap_rel(1e-8)
         .tol_feas(1e-8)
         .build()
-        .map_err(|e| OptimizerError::SolverError {
-            message: "Clarabel settings build failed".to_string(),
-            status: -1,
-            solver_message: format!("{:?}", e),
-        })?;
+        .map_err(|e| solver_error(-1, "Clarabel settings build failed", format!("{:?}", e)))?;
 
-    let c: Vec<f64> = free.iter().map(|&j| formulation.c[j]).collect();
-    let mut solver = DefaultSolver::new(&p_mat, &c, &a_mat, &b, &cones, settings);
+    let p_mat = CscMatrix::<f64>::zeros((n, n));
+    let a_mat = triplets_to_csc(lp.b.len(), n, std::mem::take(&mut lp.triplets));
+    let c: Vec<f64> = lp.free.iter().map(|&j| formulation.c[j]).collect();
+    let mut solver = DefaultSolver::new(&p_mat, &c, &a_mat, &lp.b, &lp.cones(), settings);
     solver.solve();
 
-    let status = solver.solution.status;
-    match status {
+    let solution = &solver.solution;
+    let reason = format!("{:?}", solution.status);
+    match solution.status {
         SolverStatus::Solved | SolverStatus::AlmostSolved => {
-            let mut x: Vec<f64> = (0..n).map(value).collect();
-            free.iter().zip(&solver.solution.x).for_each(|(&j, &v)| x[j] = v);
-            let z = &solver.solution.z;
-
-            // Extract bottlenecks from dual variables of capacity/storage rows.
-            // Clarabel dual z >= 0 corresponds to -marginals in SciPy HiGHS (d(Obj)/d(b_ub) = -z).
-            let mut bottlenecks = Vec::new();
-            for (idx, row) in formulation.ub_rows.iter().enumerate() {
-                if let Some(ref desc) = row.bottleneck_desc {
-                    if let Some(global_row) = ub_row[idx] {
-                        let marginal = -z[global_row];
-                        if marginal.abs() > 1e-4 {
-                            bottlenecks.push(Bottleneck {
-                                description: desc.clone(),
-                                marginal_value: (marginal * 10000.0).round() / 10000.0,
-                            });
-                        }
-                    }
-                }
-            }
-
-            Ok(SolveResult::optimal(x, bottlenecks))
+            Ok(SolveResult::optimal(lp.all_columns(&solution.x), lp.bottlenecks(&solution.z)))
         }
-        SolverStatus::PrimalInfeasible | SolverStatus::AlmostPrimalInfeasible => {
-            Err(infeasible(&format!("{:?}", status)))
-        }
+        SolverStatus::PrimalInfeasible | SolverStatus::AlmostPrimalInfeasible => Err(infeasible(&reason)),
         SolverStatus::DualInfeasible | SolverStatus::AlmostDualInfeasible => {
-            Err(OptimizerError::SolverError {
-                message: "目的関数が非有界（Unbounded）です。コスト設定を確認してください。".to_string(),
-                status: 3,
-                solver_message: format!("{:?}", status),
-            })
+            Err(solver_error(3, "目的関数が非有界（Unbounded）です。コスト設定を確認してください。", reason))
         }
-        other => Err(OptimizerError::SolverError {
-            message: "LP ソルバーが最適解に収束しませんでした。".to_string(),
-            status: 4,
-            solver_message: format!("{:?}", other),
-        }),
+        _ => Err(solver_error(4, "LP ソルバーが最適解に収束しませんでした。", reason)),
     }
 }

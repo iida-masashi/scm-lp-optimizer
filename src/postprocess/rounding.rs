@@ -37,13 +37,12 @@ pub fn round_lp_solution(
             release_out.insert((p, t), fixed.unwrap_or_else(|| apply_lot_sizing(ext, r_min, r_lot)));
         }
 
-        let arrivals = rounded_arrivals(x, model, p);
-        for t in 0..t_len {
+        for (t, arrived) in rounded_arrivals(x, model, p).into_iter().enumerate() {
             let received = model
                 .order_week(p, t)
                 .map(|t_order| *release_out.get(&(p, t_order)).unwrap_or(&0))
                 .unwrap_or(0);
-            replen_out.insert((p, t), arrivals[t] + received);
+            replen_out.insert((p, t), arrived + received);
         }
     }
 

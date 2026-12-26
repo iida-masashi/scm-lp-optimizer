@@ -111,14 +111,14 @@ fn error_response(status: StatusCode, message: String) -> Response {
     (status, Json(body)).into_response()
 }
 
-fn register(app: &Arc<App>, headers: &HeaderMap, client: IpAddr, req: &OptimizeRequestPayload) -> Result<Registered, Response> {
+fn register(app: &Arc<App>, headers: &HeaderMap, client: IpAddr, req: &OptimizeRequestPayload) -> Result<Registered, Box<Response>> {
     let id = match headers.get(RUN_ID) {
         None => new_run_id(),
         Some(v) => v
             .to_str()
             .ok()
             .filter(|v| (16..=64).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
-            .ok_or_else(|| error_response(StatusCode::BAD_REQUEST, "X-Run-Id は 16〜64 文字の英数字とハイフンで指定してください。".into()))?
+            .ok_or_else(|| Box::new(error_response(StatusCode::BAD_REQUEST, "X-Run-Id は 16〜64 文字の英数字とハイフンで指定してください。".into())))?
             .to_string(),
     };
     let control = Arc::new(RunControl::new(id.clone()));
@@ -132,7 +132,7 @@ fn register(app: &Arc<App>, headers: &HeaderMap, client: IpAddr, req: &OptimizeR
     };
     let mut running = app.running();
     if running.contains_key(&id) {
-        return Err(error_response(StatusCode::BAD_REQUEST, "この X-Run-Id の計算は実行中です。".into()));
+        return Err(Box::new(error_response(StatusCode::BAD_REQUEST, "この X-Run-Id の計算は実行中です。".into())));
     }
     running.insert(id, entry);
     drop(running);
@@ -167,7 +167,7 @@ async fn optimize_handler(
 ) -> Response {
     let registered = match register(&app, &headers, client.ip(), &req) {
         Ok(r) => r,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     run_registered(registered, move |control| {
         app.log.started(control, &req);
@@ -186,7 +186,7 @@ async fn ask_handler(
 ) -> Response {
     let registered = match register(&app, &headers, client.ip(), &req.request) {
         Ok(r) => r,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     run_registered(registered, move |control| answer_question_with(&req, control)).await
 }

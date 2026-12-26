@@ -214,8 +214,8 @@ fn shares_can_change_by_week() {
         let mut again = two_plants(solver);
         again["sourcing_quotas"] = serde_json::to_value(&r.sourcing_shares).unwrap();
         let r2 = run(&again);
-        for t in 0..5 {
-            assert!((flow(&r2, "A", "X", t) - from_a[t]).abs() <= 1.0, "{solver} week {t}");
+        for (t, before) in from_a.iter().enumerate() {
+            assert!((flow(&r2, "A", "X", t) - before).abs() <= 1.0, "{solver} week {t}");
         }
     }
 }

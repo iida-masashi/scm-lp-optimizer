@@ -51,10 +51,10 @@ impl ObjectiveCoeffs {
             pc.procure *= w.procurement;
         }
         let supply = weighted_supply_unit_costs(model, &self.pairs, w.transport);
-        for p in 0..model.n {
+        for (p, supply) in supply.iter().enumerate() {
             self.ss_penalty[p] *= w.safety_stock;
             self.setup[p] *= w.setup;
-            self.terminal_credit[p] = self.terminal_credit[p].min(0.99 * supply[p]);
+            self.terminal_credit[p] = self.terminal_credit[p].min(0.99 * supply);
         }
         self.backlog.iter_mut().for_each(|b| *b *= w.backlog);
         self.weights = w;
@@ -170,12 +170,12 @@ fn holding_coeff(cfg: &SolverConfig, hc: f64, t: usize, t_len: usize) -> f64 {
 /// surplus stock downstream at the end of the horizon.
 pub(super) fn add_terminal_value_vars(model: &LpModel, credit: &[f64], lp: &mut FormulatedLp) {
     let t_len = model.t_len;
-    for p in 0..model.n {
+    for (p, &credit) in credit.iter().enumerate() {
         let cap = model.target_inv[p][t_len - 1];
-        if credit[p] <= 0.0 || cap <= 0.0 {
+        if credit <= 0.0 || cap <= 0.0 {
             continue;
         }
-        let v = lp.add_col(cap, -credit[p]);
+        let v = lp.add_col(cap, -credit);
         lp.terminal_cols.push((p, v));
         lp.add_ub_row(vec![(v, 1.0), (var_idx(p, t_len - 1, SLOT_I, t_len), -1.0)], 0.0);
     }

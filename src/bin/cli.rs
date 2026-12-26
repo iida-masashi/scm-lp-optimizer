@@ -16,90 +16,105 @@ fn print_usage(prog: &str) {
     eprintln!("  SCM_LP_LOG=error|warn|info|debug logs each run to stderr, or to the file in SCM_LP_LOG_FILE.");
 }
 
-fn main() {
-    let args: Vec<String> = env::args().collect();
-    let mut input_path: Option<String> = None;
-    let mut output_path: Option<String> = None;
-    let mut profit_override: Option<bool> = None;
+/// The command line is wrong: show how to use it.
+fn usage_error(prog: &str) -> ! {
+    print_usage(prog);
+    process::exit(1)
+}
 
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-i" | "--input" => {
-                if i + 1 < args.len() {
-                    input_path = Some(args[i + 1].clone());
-                    i += 2;
-                } else {
-                    print_usage(&args[0]);
-                    process::exit(1);
-                }
-            }
-            "-o" | "--output" => {
-                if i + 1 < args.len() {
-                    output_path = Some(args[i + 1].clone());
-                    i += 2;
-                } else {
-                    print_usage(&args[0]);
-                    process::exit(1);
-                }
-            }
+fn fail(message: String) -> ! {
+    eprintln!("{message}");
+    process::exit(1)
+}
+
+#[derive(Default)]
+struct Args {
+    input: Option<String>,
+    output: Option<String>,
+    /// `--objective`: maximize profit (or not).
+    profit: Option<bool>,
+}
+
+/// Exits after `--help`, `--version` and wrong arguments.
+fn parse_args() -> Args {
+    let args: Vec<String> = env::args().collect();
+    let prog = &args[0];
+    let mut out = Args::default();
+    let mut rest = args.iter().skip(1);
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "-i" | "--input" => out.input = Some(rest.next().unwrap_or_else(|| usage_error(prog)).clone()),
+            "-o" | "--output" => out.output = Some(rest.next().unwrap_or_else(|| usage_error(prog)).clone()),
             "--objective" => {
-                profit_override = match args.get(i + 1).map(String::as_str) {
+                out.profit = match rest.next().map(String::as_str) {
                     Some("cost") => Some(false),
                     Some("profit") => Some(true),
-                    _ => {
-                        print_usage(&args[0]);
-                        process::exit(1);
-                    }
-                };
-                i += 2;
+                    _ => usage_error(prog),
+                }
             }
             "-V" | "--version" => {
                 println!("scm-lp-cli {VERSION} (solvers: {})", available_solvers().join(", "));
-                return;
-            }
-            "-h" | "--help" => {
-                print_usage(&args[0]);
                 process::exit(0);
             }
-            other if input_path.is_none() && !other.starts_with('-') => {
-                input_path = Some(other.to_string());
-                i += 1;
+            "-h" | "--help" => {
+                print_usage(prog);
+                process::exit(0);
             }
-            _ => {
-                print_usage(&args[0]);
-                process::exit(1);
-            }
+            other if out.input.is_none() && !other.starts_with('-') => out.input = Some(other.to_string()),
+            _ => usage_error(prog),
         }
     }
+    out
+}
 
-    let raw_json = match input_path.as_deref() {
+fn read_input(path: Option<&str>) -> String {
+    match path {
         None | Some("-") => {
             let mut buf = String::new();
             if let Err(e) = io::stdin().read_to_string(&mut buf) {
-                eprintln!("Error reading stdin: {}", e);
-                process::exit(1);
+                fail(format!("Error reading stdin: {e}"));
             }
             buf
         }
-        Some(path) => match fs::read_to_string(path) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("Error reading input file '{}': {}", path, e);
-                process::exit(1);
-            }
-        },
-    };
-
-    let mut req: OptimizeRequestPayload = match serde_json::from_str(&raw_json) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("Error parsing JSON input: {}", e);
-            process::exit(1);
+        Some(path) => {
+            fs::read_to_string(path).unwrap_or_else(|e| fail(format!("Error reading input file '{path}': {e}")))
         }
-    };
+    }
+}
 
-    if let Some(profit) = profit_override {
+fn write_output(path: Option<&str>, json: &str) {
+    match path {
+        None | Some("-") => {
+            let _ = io::stdout().write_all(json.as_bytes());
+            let _ = io::stdout().write_all(b"\n");
+        }
+        Some(path) => {
+            if let Err(e) = fs::write(path, json) {
+                fail(format!("Error writing output file '{path}': {e}"));
+            }
+        }
+    }
+}
+
+fn error_json(message: String) -> String {
+    let body = serde_json::json!({
+        "status": "error",
+        "objective_value": null,
+        "bottlenecks": [],
+        "warnings": [],
+        "error_msg": message,
+        "facts": [],
+        "edits": []
+    });
+    serde_json::to_string_pretty(&body).unwrap()
+}
+
+fn main() {
+    let args = parse_args();
+    let raw_json = read_input(args.input.as_deref());
+    let mut req: OptimizeRequestPayload =
+        serde_json::from_str(&raw_json).unwrap_or_else(|e| fail(format!("Error parsing JSON input: {e}")));
+    if let Some(profit) = args.profit {
         req.config.profit_maximization = profit;
     }
 
@@ -109,42 +124,12 @@ fn main() {
     log.started(&control, &req);
     let result = run_optimization_with(&req, &control);
     log.finished(&control, &req, &result);
-    let resp = match result {
-        Ok(res) => res,
-        Err(e) => {
-            let err_resp = serde_json::json!({
-                "status": "error",
-                "objective_value": null,
-                "bottlenecks": [],
-                "warnings": [],
-                "error_msg": e.to_string(),
-                "facts": [],
-                "edits": []
-            });
-            let out_str = serde_json::to_string_pretty(&err_resp).unwrap();
-            eprintln!("{}", out_str);
-            process::exit(2);
-        }
-    };
+    let resp = result.unwrap_or_else(|e| {
+        eprintln!("{}", error_json(e.to_string()));
+        process::exit(2)
+    });
 
-    let out_json = match serde_json::to_string_pretty(&resp) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("Error serializing JSON output: {}", e);
-            process::exit(1);
-        }
-    };
-
-    match output_path.as_deref() {
-        None | Some("-") => {
-            let _ = io::stdout().write_all(out_json.as_bytes());
-            let _ = io::stdout().write_all(b"\n");
-        }
-        Some(path) => {
-            if let Err(e) = fs::write(path, out_json) {
-                eprintln!("Error writing output file '{}': {}", path, e);
-                process::exit(1);
-            }
-        }
-    }
+    let out_json =
+        serde_json::to_string_pretty(&resp).unwrap_or_else(|e| fail(format!("Error serializing JSON output: {e}")));
+    write_output(args.output.as_deref(), &out_json);
 }

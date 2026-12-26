@@ -302,16 +302,29 @@ pub(super) fn add_soft_limits(
     rows: &CapacityRows,
     lp: &mut FormulatedLp,
 ) {
-    let soft = &model.soft;
-    let w = &cfg.cost_weights;
-    let time_based = |line: &(String, String)| rows.line_time_based.get(line).copied().unwrap_or(false);
-
     // Before overtime joins the line rows: usage counts all production of the line.
-    let mut min_usage: Vec<_> = soft.min_usage.iter().collect();
+    add_min_usage(model, &cfg.cost_weights, rows, lp);
+    add_overtime(model, &cfg.cost_weights, rows, lp);
+    add_storage_overflow(model, &cfg.cost_weights, rows, lp);
+    add_max_inventory(model, cfg, k, lp);
+    if cfg.safety_stock_basis == SafetyStockBasis::Ratio {
+        add_ratio_surcharges(model, &cfg.cost_weights, k, lp);
+    }
+    add_plan_change_minimums(model, &cfg.cost_weights, k, lp);
+}
+
+impl CapacityRows {
+    fn time_based(&self, line: &(String, String)) -> bool {
+        self.line_time_based.get(line).copied().unwrap_or(false)
+    }
+}
+
+fn add_min_usage(model: &LpModel, w: &CostWeights, rows: &CapacityRows, lp: &mut FormulatedLp) {
+    let mut min_usage: Vec<_> = model.soft.min_usage.iter().collect();
     min_usage.sort_by(|a, b| a.0.cmp(b.0));
     for (line, m) in min_usage {
         for t in 0..model.t_len {
-            let min = min_usage_at(model, line, time_based(line), t, m);
+            let min = min_usage_at(model, line, rows.time_based(line), t, m);
             let Some(&row) = rows.line.get(&(line.0.clone(), line.1.clone(), t)).filter(|_| min > 0.0) else {
                 continue;
             };
@@ -320,11 +333,13 @@ pub(super) fn add_soft_limits(
             lp.add_ub_row(terms, -min);
         }
     }
+}
 
-    let mut overtime: Vec<_> = soft.overtime.iter().collect();
+fn add_overtime(model: &LpModel, w: &CostWeights, rows: &CapacityRows, lp: &mut FormulatedLp) {
+    let mut overtime: Vec<_> = model.soft.overtime.iter().collect();
     overtime.sort_by(|a, b| a.0.cmp(b.0));
     for (line, e) in overtime {
-        let tb = time_based(line);
+        let tb = rows.time_based(line);
         for t in 0..model.t_len {
             let key = (line.0.clone(), line.1.clone(), t);
             let line_row = rows.line.get(&key);
@@ -343,8 +358,10 @@ pub(super) fn add_soft_limits(
             lp.soft.overtime.insert(key, col);
         }
     }
+}
 
-    let mut storage: Vec<_> = soft.storage.iter().collect();
+fn add_storage_overflow(model: &LpModel, w: &CostWeights, rows: &CapacityRows, lp: &mut FormulatedLp) {
+    let mut storage: Vec<_> = model.soft.storage.iter().collect();
     storage.sort_by(|a, b| a.0.cmp(b.0));
     for (loc, e) in storage {
         for t in 0..model.t_len {
@@ -354,31 +371,37 @@ pub(super) fn add_soft_limits(
             }
         }
     }
+}
 
+fn add_max_inventory(model: &LpModel, cfg: &SolverConfig, k: &ObjectiveCoeffs, lp: &mut FormulatedLp) {
     for p in 0..model.n {
-        let Some(m) = soft.max_inventory.get(&p) else { continue };
+        let Some(m) = model.soft.max_inventory.get(&p) else { continue };
         let penalty = excess_inventory_penalty(cfg, k, p, m);
         for t in 0..model.t_len {
-            let col = lp.add_soft_col(SoftKind::ExcessInventory, f64::INFINITY, penalty, w);
+            let col = lp.add_soft_col(SoftKind::ExcessInventory, f64::INFINITY, penalty, &cfg.cost_weights);
             lp.add_ub_row(vec![(var_idx(p, t, SLOT_I, model.t_len), 1.0), (col, -1.0)], m.max);
         }
     }
+}
 
-    if cfg.safety_stock_basis == SafetyStockBasis::Ratio {
-        for p in 0..model.n {
-            for t in 0..model.t_len {
-                let target = model.target_inv[p][t];
-                if target <= 0.0 {
-                    continue;
-                }
-                for b in 1..=RATIO_BREAKS {
-                    let col = lp.add_soft_col(SoftKind::SafetyStock, f64::INFINITY, RATIO_STEP * k.ss_penalty[p], w);
-                    lp.add_ub_row(vec![(var_idx(p, t, SLOT_SS, model.t_len), 1.0), (col, -1.0)], b as f64 * RATIO_SHARE * target);
-                }
+/// Safety stock priced by its ratio: a surcharge that rises in steps with the share that is missing.
+fn add_ratio_surcharges(model: &LpModel, w: &CostWeights, k: &ObjectiveCoeffs, lp: &mut FormulatedLp) {
+    for p in 0..model.n {
+        for t in 0..model.t_len {
+            let target = model.target_inv[p][t];
+            if target <= 0.0 {
+                continue;
+            }
+            for b in 1..=RATIO_BREAKS {
+                let col = lp.add_soft_col(SoftKind::SafetyStock, f64::INFINITY, RATIO_STEP * k.ss_penalty[p], w);
+                lp.add_ub_row(vec![(var_idx(p, t, SLOT_SS, model.t_len), 1.0), (col, -1.0)], b as f64 * RATIO_SHARE * target);
             }
         }
     }
+}
 
+/// Quantities below the minimums of `plan_change_limits`.
+fn add_plan_change_minimums(model: &LpModel, w: &CostWeights, k: &ObjectiveCoeffs, lp: &mut FormulatedLp) {
     let l = &model.limits;
     let penalty = plan_change_penalty(k);
     for (kind, cells) in [(SLOT_P, &l.production_min), (SLOT_E, &l.order_min), (SLOT_R, &l.replenishment_min)] {

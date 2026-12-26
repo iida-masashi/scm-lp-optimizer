@@ -327,22 +327,16 @@ fn assemble_response(
 
     let line_utilizations = compute_line_utilizations(&post.prod_raw, &post.runs, model, req, &solved.bottlenecks);
     let transport_flows = compute_transport_flows(&post.ship_out, &post.lanes, x, lp, model, req);
-    let (sku_psi_details, segments) = analytics::compute_psi_and_segments(
-        &post.prod_raw,
-        &post.replen_out,
-        &post.release_out,
-        &post.ship_out,
-        &post.lanes,
-        &post.runs,
-        x,
-        Some(lp),
-        &post.substitution,
-        model,
-        req,
-    );
+    let plan = analytics::PlanView::new(model, lp, x, &post);
+    let (sku_psi_details, segments) = analytics::compute_psi_and_segments(&plan, req);
     let capacity_deviations = analytics::compute_capacity_deviations(model, lp, x, &post, &sku_psi_details);
-    let cost_summary =
-        analytics::compute_cost_summary(model, &req.config, lp, x, &post, &sku_psi_details, &segments, &capacity_deviations);
+    let reported = analytics::ReportedPlan {
+        post: &post,
+        psi: &sku_psi_details,
+        segments: &segments,
+        deviations: &capacity_deviations,
+    };
+    let cost_summary = analytics::compute_cost_summary(model, &req.config, lp, x, &reported);
     let root_causes = compute_root_causes(&sku_psi_details, &line_utilizations, model, req);
 
     let handling_loads = analytics::handling_loads(model, &sku_psi_details);

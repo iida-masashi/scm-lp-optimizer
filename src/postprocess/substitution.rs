@@ -48,11 +48,13 @@ pub(super) fn plan_flows(
     for (i, e) in sub.edges.iter().enumerate().filter(|(_, e)| e.forward) {
         let back = |(_, b): &(usize, &crate::lp_model::substitution::Edge)| !b.forward && (b.demand, b.used) == (e.used, e.demand);
         if let Some((j, _)) = sub.edges.iter().enumerate().find(back) {
-            for t in 0..t_len {
-                let both = flows[i][t].min(flows[j][t] / e.ratio);
-                flows[i][t] -= both;
-                flows[j][t] -= both * e.ratio;
+            let mut forward = std::mem::take(&mut flows[i]);
+            for (f, b) in forward.iter_mut().zip(&mut flows[j]) {
+                let both = f.min(*b / e.ratio);
+                *f -= both;
+                *b -= both * e.ratio;
             }
+            flows[i] = forward;
         }
     }
     for (i, e) in sub.edges.iter().enumerate().filter(|(_, e)| e.forward) {

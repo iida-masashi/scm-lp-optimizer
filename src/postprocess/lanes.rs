@@ -190,7 +190,7 @@ impl Lanes {
 
     /// Supplier `p` ships on at least one leg.
     pub(crate) fn supplies(&self, model: &LpModel, p: usize) -> bool {
-        model.transport_consumers.get(&p).map_or(false, |v| !v.is_empty())
+        model.transport_consumers.get(&p).is_some_and(|v| !v.is_empty())
             || model.edge_index.from[p].iter().any(|&e| self.lane_dsts.contains(&model.transport_edges[e].1))
     }
 

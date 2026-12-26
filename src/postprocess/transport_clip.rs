@@ -1,6 +1,7 @@
 //! PMU-9b: a source cannot ship (or feed a BOM parent) more than it has
 //! (`solver_base._clip_transport_to_supply`).
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use crate::lookups::round_down_to_lot;
@@ -96,7 +97,7 @@ impl ClipState<'_> {
     fn cut_shipments(&mut self, legs: &[Leg], mut deficit: f64, cum: &mut f64) -> f64 {
         let mut sorted_legs = legs.to_vec();
         if self.model.demand_model.segments.is_empty() && !self.fair {
-            sorted_legs.sort_by(|a, b| self.leg_shipped(b).cmp(&self.leg_shipped(a)));
+            sorted_legs.sort_by_key(|leg| Reverse(self.leg_shipped(leg)));
         } else {
             let excess = |leg: &Leg| self.lanes.delta(leg, self.ship_out, self.x, self.model);
             sorted_legs.sort_by(|a, b| excess(b).total_cmp(&excess(a)));
@@ -205,7 +206,7 @@ pub fn clip_transport_to_supply(
 
     for p in order {
         let has_drains = st.lanes.supplies(model, p);
-        let has_bom = model.bom_consumers.get(&p).map_or(false, |v| !v.is_empty());
+        let has_bom = model.bom_consumers.get(&p).is_some_and(|v| !v.is_empty());
         if (!has_drains && !has_bom) || model.freeze.unlimited.contains(&p) {
             continue;
         }

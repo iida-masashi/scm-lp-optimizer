@@ -389,11 +389,11 @@ impl Plan<'_> {
         };
         for (p, pair) in m.all_pairs.iter().enumerate() {
             let has_max = (0..m.t_len).any(|t| m.limits.inventory.contains_key(&(p, t)));
-            let stock = if has_max { self.stock(p, &self.outflow(p)) } else { Vec::new() };
-            for t in 0..m.t_len {
+            let stock = if has_max { self.stock(p, &self.outflow(p)) } else { vec![0.0; m.t_len] };
+            for (t, &stock) in stock.iter().enumerate() {
                 let receipts = self.receipts(p, t);
                 let checks = [
-                    ("在庫", m.limits.inventory.get(&(p, t)).map(|&v| (stock[t], v)), 1.0),
+                    ("在庫", m.limits.inventory.get(&(p, t)).map(|&v| (stock, v)), 1.0),
                     ("総入庫", m.limits.receipt.get(&(p, t)).map(|&v| (receipts, v)), 1.0),
                     ("総入庫", m.limits.receipt_min.get(&(p, t)).map(|&v| (receipts, v)), -1.0),
                 ];

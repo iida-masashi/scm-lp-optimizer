@@ -1,9 +1,10 @@
 //! MILP backend (openSCM `solver_highs._highs_add_lot_and_setup_constraints` + `_solve_highs_milp`).
 //!
 //! The continuous LP built by `formulate_lp` is extended with
-//!   * `Z` integer lot-count variables (`P = lot * Z`) for production / shipping / procurement lots,
-//!   * `Y` binary setup / minimum-batch variables (`P <= M*Y`, `P >= min*Y`), with `setup_cost`
-//!     charged in the objective and `setup_time_hours` consuming line capacity,
+//! * `Z` integer lot-count variables (`P = lot * Z`) for production / shipping / procurement lots,
+//! * `Y` binary setup / minimum-batch variables (`P <= M*Y`, `P >= min*Y`), with `setup_cost`
+//!   charged in the objective and `setup_time_hours` consuming line capacity,
+//!
 //! and solved with HiGHS (`highs` crate, branch & cut). Duals do not exist for a MILP,
 //! so bottlenecks are reported as binding rows with marginal value 1.0 (same as openSCM).
 //! Setups that last over several weeks are formulated in [`carryover`].
@@ -198,7 +199,7 @@ pub(crate) fn overtime_ub(model: &LpModel, lp: &FormulatedLp, p: usize, t: usize
     lp.soft
         .overtime
         .iter()
-        .filter(|((l, ln, w), _)| l == loc && *w == t && line.map_or(true, |x| x == ln))
+        .filter(|((l, ln, w), _)| l == loc && *w == t && line.is_none_or(|x| x == ln))
         .map(|((l, ln, _), &col)| {
             let time_based = lp.line_mode.get(&(l.clone(), ln.clone())).is_some_and(|m| m.0);
             let units = match line {
@@ -348,12 +349,12 @@ fn add_line_setups(
     b: &mut Builder<'_>,
     p: usize,
     t: usize,
-    s_time: f64,
     ub: f64,
     line_row_idx: &HashMap<(String, String, usize), usize>,
     line_mode: &HashMap<(String, String), (bool, f64, f64)>,
 ) {
     let Some(base) = b.lp.pa_base else { return };
+    let s_time = model.lookups.setup_time_map.get(&model.key(p)).copied().unwrap_or(0.0);
     let loc = &model.all_pairs[p].location;
     let own: Vec<usize> = (0..model.alt_line_edges.len()).filter(|&e| model.alt_line_edges[e].p == p).collect();
     let alt_col = |e: usize| base + e * model.t_len + t;
@@ -434,7 +435,7 @@ fn add_production_structure(
         let per_line = has_alt && !model.legacy;
         if setups && s_time > 0.0 && per_line {
             let ub = if hi.is_finite() { hi.min(horizon_ub) } else { horizon_ub };
-            add_line_setups(model, b, p, t, s_time, ub, line_row_idx, line_mode);
+            add_line_setups(model, b, p, t, ub, line_row_idx, line_mode);
         }
         if setups && (p_min > 0 || s_cost > 0.0 || (s_time > 0.0 && !per_line)) {
             let mut ub = horizon_ub;
