@@ -113,6 +113,10 @@ function renderPsiScreen() {
       return `<td class="${cls}">${v.toLocaleString()}</td>`;
     };
 
+    const byRecipe = (currentResponse.recipe_production || []).filter(p => p.location === first.location && p.sku === first.sku);
+    const recipeIds = [...new Set(byRecipe.map(p => p.recipe_id))];
+    const recipeQty = (id, week) => byRecipe.filter(p => p.recipe_id === id && p.week_start === week).reduce((s, p) => s + p.qty, 0);
+
     html += `<div class="card">
       <div class="card-header">
         <div>
@@ -144,6 +148,11 @@ function renderPsiScreen() {
               ${rows.map(r => fmtCell(r.production_qty, 'val-pos-supply')).join('')}
               <td class="val-pos-supply">${sumOf(r => r.production_qty).toLocaleString()}</td>
             </tr>
+            ${recipeIds.map(id => `<tr>
+              <td class="left" style="padding-left:24px; color:var(--text-muted);">└ うち製法 ${escapeHtml(id)}</td>
+              ${rows.map(r => fmtCell(recipeQty(id, r.week_start))).join('')}
+              <td>${sumOf(r => recipeQty(id, r.week_start)).toLocaleString()}</td>
+            </tr>`).join('')}
             <tr>
               <td class="left">3. 拠点間輸送入荷 (Transport In)</td>
               ${rows.map(r => fmtCell(r.transport_in_qty, 'val-pos-supply')).join('')}

@@ -1,0 +1,1 @@
+location,sku,recipe_id,line_id,rate_per_hour,yield_rate,variable_manufacturing_cost,setup_cost,setup_time_hours,min_production_qty,production_lot_size,max_production_qty,valid_from,valid_to,usage

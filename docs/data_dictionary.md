@@ -16,6 +16,8 @@
 | `item_locations` | `Vec<ItemLocationRow>` | 任意 | 拠点×品目別のロットサイズ・リードタイム・単価・原価・安全在庫週数マスタ |
 | `locations` | `Vec<LocationRow>` | 任意 | 拠点別の保管費・保管能力マスタ |
 | `line_eligibility` | `Vec<LineEligibilityRow>` | 任意 | 代替ライン |
+| `recipes` | `Vec<RecipeRow>` | 任意 | 追加の製法（部材・ライン・費用の違う作り方） |
+| `firm_recipe_production` | `Vec<FirmRecipeProductionRow>` | 任意 | 確定した生産のうち、追加の製法で作る分 |
 | `uom_factors` | `Vec<UomFactorRow>` | 任意 | 保管単位・輸送能力の単位の換算係数 |
 | `init_lots` | `Vec<InitLotRow>` | 任意 | 期首ロット（失効週） |
 | `init_inventory` | `Vec<InitInventoryRow>` | 任意 | 計画開始時点（$t=0$ 期首）の初期在庫データ |
@@ -220,6 +222,7 @@
 | `yield_rate` | `f64?` | 任意 | `1.0` | 製造歩留まり率 $\eta$ $(0 < \eta \le 1.0]$ |
 | `scrap_rate` | `f64?` | 任意 | `0.0` | 子部品のスクラップ率 $s$ $[0.0 \le s < 1.0)$ |
 | `valid_from` / `valid_to` | `String?` | 任意 | 無期限 | 有効期間（下記「BOM 有効期間」参照） |
+| `recipe_id` | `String?` | 任意 | `null` | この部材を使う製法。空欄は標準の製法。値があれば `recipes` に同じ製法の行が必要で、行の `line_id`・`rate_per_hour`・`yield_rate` は使わない（[3.24](#324-追加の製法-recipes--firm_recipe_production)） |
 
 ---
 
@@ -578,7 +581,7 @@
 | `lot_sizing` | `item_locations`、`transport_routes` | `enforce` / `ignore` | `config.constraints.lot_sizes` |
 | `safety_stock_basis` | `item_locations` | `quantity` / `ratio` | `config.safety_stock_basis` |
 | `holding_cost_basis` | `locations` | `ending` / `average` | `config.holding_cost_basis` |
-| `usage` | `transport_routes`、`line_eligibility` | `auto` / `manual` | `auto` |
+| `usage` | `transport_routes`、`line_eligibility`、`recipes` | `auto` / `manual` | `auto` |
 | `demand_policy` | `item_locations` | `lost` / `backorder` | `backorder_skus` の品目は `backorder`、ほかは `lost` |
 | `prebuild_max_weeks` | `item_locations` | 0 以上の週数 | 制限なし |
 
@@ -590,7 +593,7 @@
 
 **`lot_sizing`**: 輸送のロットは経路ごとに決まるので、`transport_routes` の行に指定します。`item_locations` の行の値は、生産と調達だけに使います。
 
-**`usage: "manual"`**: 緊急時だけ使うラインや経路を登録しておくための指定です。計画には使わず、欠品した品目か、その供給元（使っている経路と BOM をさかのぼった先）に該当する行があれば、警告 `manual_source_could_help` を返します。経路がすべて `manual` の納品先には、確定済みの補充数量と入荷予定だけが届きます。ほかに生産も調達の設定もなければ欠品にし、調達には置き換えません。
+**`usage: "manual"`**: 緊急時だけ使うライン、経路、製法を登録しておくための指定です。計画には使わず、欠品した品目か、その供給元（使っている経路と BOM をさかのぼった先）に該当する行があれば、警告 `manual_source_could_help` を返します。経路がすべて `manual` の納品先には、確定済みの補充数量と入荷予定だけが届きます。ほかに生産も調達の設定もなければ欠品にし、調達には置き換えません。
 
 **`prebuild_max_weeks`**: 週末の在庫の上限は、先の `n` 週の需要と安全在庫の合計です。
 
@@ -599,6 +602,37 @@
 - 自分のロット1回分と、供給先や親品目が一度に引き取るロットの分は、上限に加えます。
 - 期首在庫と確定済みの入荷は前倒しとみなさず、残っている間はその量まで認めます。
 - `lp` と `highs` では、丸めで発注や生産をロットに切り上げるため、上限を超えることがあります。超えた分には欠品より高いペナルティを付け、警告 `prebuild_limit_exceeded` を返します。
+
+---
+
+### 3.24 追加の製法 (`recipes` / `firm_recipe_production`)
+
+同じ拠点の同じ品目を、部材・ライン・費用の違う複数の製法で作れます。`recipe_id` のない `bom` の行が**標準の製法**、`recipes` の行が**追加の製法**です。計画は費用の安い製法を選び、能力や部材が足りないときは別の製法へ振り替えます。
+
+`recipes`（`recipes.csv`）:
+
+| フィールド名 | 型 | 必須 | 空欄のとき | 説明 |
+| :--- | :--- | :---: | :--- | :--- |
+| `location` / `sku` / `recipe_id` | `String` | **必須** | - | 製法のキー |
+| `line_id` | `String?` | 任意 | 標準と同じ | 使うライン。`lines` にあるもの |
+| `rate_per_hour` / `yield_rate` | `f64?` | 任意 | 標準と同じ | 生産レート / 歩留まり |
+| `variable_manufacturing_cost` | `f64?` | 任意 | 標準と同じ | 1個あたりの加工費の全額（部材費を含まない） |
+| `setup_cost` / `setup_time_hours` | `f64?` | 任意 | 標準と同じ | 1回の段取りの費用と時間（`milp`） |
+| `min_production_qty` | `i64?` | 任意 | 品目の値 | この製法を使う週の下限。品目にも下限があれば、大きいほうを使う |
+| `production_lot_size` | `i64?` | 任意 | 品目の値 | この製法のロット |
+| `max_production_qty` | `i64?` | 任意 | なし | この製法の週の上限。品目の `max_production_qty` は全製法の合計に効く |
+| `valid_from` / `valid_to` | `String?` | 任意 | 無期限 | 有効な生産開始週（`YYYY-MM-DD`、両端を含む） |
+| `usage` | `String?` | 任意 | `"auto"` | `"manual"` の製法は計画で選ばない（[3.23](#323-行ごとの処理の選択)）。確定した生産には使える |
+
+`firm_recipe_production`（`firm_recipe_production.csv`）: `location`、`sku`、`recipe_id`、`week_start`、`qty`（すべて必須）。
+
+- 部材は、`bom` に `recipe_id` を付けて登録します。
+- **加工費の比べ方**: 標準の製法の加工費は、品目の `cost` から部材費を引いた額に `variable_manufacturing_cost` を足した額です。`cost` がなければ、部材費を引かず `config.production_cost`（既定 5.0）に足します。追加の製法には `config.production_cost` を足しません。`cost` を使わずに `variable_manufacturing_cost` だけで比べるときは、`config.production_cost` を 0 にします。
+- **確定した生産**: 標準の製法で作るとみなします。追加の製法で作る分は `firm_recipe_production` で渡します。前回の応答の `recipe_production` をそのまま渡せます。確定していない週の行は無視します。合計が確定した生産数を超えると入力エラーです。
+- リードタイムは全製法で共通です。`line_eligibility` の代替ラインは、標準の製法だけに使います。
+- 部材の安全在庫など、在庫の目標は標準の製法の使用量で決めます。追加の製法だけで使う部材には、`safety_stock_qty` で目標を指定できます。
+- 7対3のような製法ごとの割合は指定できません。
+- 次は入力エラーです: 部材のない製法、`recipes` にない `recipe_id`、標準の製法のない品目の追加の製法、同じキーの重複、`milp` で `setup_carryover` のラインを使う品目の追加の製法、`legacy_openscm_parity: true` での使用。
 
 ---
 
@@ -618,6 +652,7 @@
 | `root_causes` | `Vec<RootCauseDiagnostic>` | 欠品・安全在庫割れの原因と対策案。項目は 4.6 |
 | `warnings` | `Vec<ModelWarning>` | `code`, `location?`, `sku?`, `week?`, `message` |
 | `alt_line_usage` | `Vec<AltLineUsageRow>` | 代替ラインへの割当内訳（ロットに丸める前のソルバーの解。計画列には保存されない）。最終計画の内訳は `line_utilizations` |
+| `recipe_production` | `Vec<RecipeProductionRow>` | 最終計画のうち追加の製法で作る分（`location`、`sku`、`recipe_id`、`week_start`、`qty`、`line_id`）。`week_start` は完成週。`production_qty` の残りは標準の製法で作る |
 | `demand_fulfillment` | `Vec<DemandFulfillmentRow>` | 需要区分ごとの需要・納入（`delivered_qty`）・未納（`shortage_qty`）・あきらめた量（`lost_qty`）。区分か `max_delay_weeks` を使う品目だけ |
 | `handling_loads` | `Vec<HandlingLoadRow>` | 荷役の能力か費用のある拠点の、週ごとの入庫・出庫と能力 |
 | `vehicle_usage` | `Vec<VehicleUsageRow>` | 区間・出荷週・車種ごとの台数、区間の積載量、積載能力、固定費 |
@@ -641,7 +676,7 @@
 | `total` | `operating_total` + `penalty_total` + `terminal_inventory_credit` |
 | `operating_total` | `production` + `alternate_line` + `overtime` + `setup` + `procurement` + `procurement_fixed` + `transport` + `transport_fixed` + `handling` + `holding` + `storage_overflow` |
 | `penalty_total` | `shortage_penalty` + `backlog_penalty` + `safety_stock_penalty` + `min_usage_penalty` + `excess_inventory_penalty` + `quota_penalty` + `shelf_life_penalty` + `fixed_demand_penalty` + `plan_stability_penalty` |
-| `production` / `alternate_line` | 生産 / 代替ラインで作ったことによる追加費用 |
+| `production` / `alternate_line` | 生産（追加の製法は、その製法の加工費） / 代替ラインで作ったことによる追加費用 |
 | `overtime` / `storage_overflow` | 生産能力の拡張 / 保管能力の超過。`cost_weights` では、それぞれ `production` と `holding` の重みが掛かる |
 | `min_usage_penalty` / `excess_inventory_penalty` | 最低稼働の未達 / 最大在庫と前倒しの上限の超過。`cost_weights` の対象外 |
 | `setup` | 段取り費。`final_plan` では、生産のある週ごとに1回（使ったラインの数によらない）。`lines.setup_carryover` のラインでは、段取りを始めるごとに1回。`solver_solution` では MILP だけが計上する |
@@ -685,11 +720,11 @@
 | `milp_only_setting` | 固定の材料消費、発注の固定費、下がる単価（`cost_tiers`）、段取りの引き継ぎ（`setup_carryover`）のどれかが設定されているが、LP のソルバーなので計画に使っていない |
 | `setup_item_not_on_line` | `lines.setup_item` の品目をそのラインで生産しないため、どの品目にも最初の段取りを計上した |
 | `cheaper_route_not_used` | リードタイムが最短の経路だけを使っているが、より安い経路がある。`dynamic_sourcing` を `true` に、またはその品目の `sourcing_mode` を `"dynamic"` にすると費用で選ぶ |
-| `manual_source_could_help` | 欠品した品目か、その供給元（経路と BOM の上流）に、`usage: "manual"` の経路または代替ラインがある。`location` と `sku` はその行の納品先または生産拠点と品目。使えば必ず減るとは限らない（計算し直して確かめてはいない） |
+| `manual_source_could_help` | 欠品した品目か、その供給元（経路と BOM の上流）に、`usage: "manual"` の経路、代替ライン、追加の製法のどれかがある。`location` と `sku` はその行の納品先または生産拠点と品目。使えば必ず減るとは限らない（計算し直して確かめてはいない） |
 | `prebuild_limit_exceeded` | 確定数量やロットの丸めのために、在庫が `prebuild_max_weeks` の上限を超えた |
 | `class_factor_ignored` | 利益最大化のため、需要区分の `shortage_penalty_factor` を使っていない |
 | `quota_not_applied` / `lead_time_not_applied` / `cost_tier_not_applied` | 対象の生産・経路・調達が計画にないため、行を無視した |
-| `bom_not_valid` | 生産開始週に有効な `bom` の行がない週があり、その週は生産しない計画にした。品目ごとに1件で、`week` は最初の完成週 |
+| `bom_not_valid` | 生産開始週に有効な `bom` の行がなく、追加の製法も使えない週があり、その週は生産しない計画にした。品目ごとに1件で、`week` は最初の完成週 |
 | `firm_production_without_bom` | 確定した生産の開始週に有効な `bom` の行がない。数量は残し、部材の消費は計上していない |
 | `safety_stock_capped` | 安全在庫の目標が最大在庫を超えるため、最大在庫まで下げた |
 | `limit_not_met` | 確定数量やロット、能力や材料の不足のために、在庫・総入庫・輸送量・荷役・台数の上限、または総入庫・変動幅の下限を守れなかった |
@@ -698,6 +733,7 @@
 | `firm_draw_exceeds_supply` | 確定した引当が供給を超える |
 | `fixed_quantity_without_source` | 計画の対象外に固定した数量に、対応する生産・輸送・調達の設定がない |
 | `alt_line_split_not_persisted` | 代替ラインの内訳は計画列に保存されない。最終計画の内訳は `line_utilizations`、丸める前の割当は `alt_line_usage` |
+| `recipe_split_not_persisted` | 追加の製法で作る数量は計画列に保存されない。内訳は `recipe_production` |
 | `lane_split_not_persisted` | 輸送ルートの内訳は計画列に保存されない |
 | `missing_cost_master` | 利益最大化で必要な項目がなく、既定値で代用した |
 | `mixed_cost_basis` | BOM の親子で `variable_cost` と `cost` が混在している |
@@ -717,7 +753,7 @@
 | `utilization_pct` | 稼働率（%） |
 | `is_bottleneck` | 能力の上限に達している |
 | `shadow_price` | 能力を1単位増やしたときの目的関数の変化の大きさ |
-| `sku_breakdown` | 品目別の `production_qty`、`used_hours`、`share_pct`（能力に占める割合）、`setup_start`、`alternate`（このラインがその品目の代替ラインなら `true`。`setup_start` と `alternate` は `true` のときだけ出力） |
+| `sku_breakdown` | 品目・製法別の `production_qty`、`recipe_id`（追加の製法のときだけ出力）、`used_hours`、`share_pct`（能力に占める割合）、`setup_start`、`alternate`（このラインがその品目の代替ラインなら `true`。`setup_start` と `alternate` は `true` のときだけ出力） |
 
 代替ラインで作る分は、主ラインではなく代替ラインの行に入ります。使用時間と稼働率は `efficiency_rate` で割り増すので、数量の基準でも `used_quantity / max_capacity_quantity` より高くなります。
 
@@ -783,7 +819,8 @@
 
 - ISO 日付（`YYYY-MM-DD`、両端含む）。省略した側は無期限。
 - 親の完成週 `tp` に対し、着手週 `weeks[max(0, tp - production_lt)]` が範囲内の行だけを有効とする（在庫収支・需要伝播・供給原価・後処理の全てで同じ判定）。
-- 有効な行が1つもない週に着手する生産は計画しない（警告 `bom_not_valid`）。確定した数量は残す（警告 `firm_production_without_bom`）。`legacy_openscm_parity: true` では、openSCM と同じく部材を消費せずに生産する。
+- 追加の製法（`recipes`）の部材にも同じ判定を使い、`recipes` の期間とあわせて製法ごとに使える週を決める。標準の製法が使えない週も、追加の製法が使えれば生産する。
+- 使える製法が1つもない週に着手する生産は計画しない（警告 `bom_not_valid`）。確定した数量は残す（警告 `firm_production_without_bom`）。`legacy_openscm_parity: true` では、openSCM と同じく部材を消費せずに生産する。
 - `rate_per_hour` と `yield_rate` も、着手週に有効な行の値を使う。有効な行に値がなければ、BOM の最初の行の値を使う。供給原価の計算には、BOM の最初の行の値を使う。
 
 ## 確定セルと後処理

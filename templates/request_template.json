@@ -101,9 +101,44 @@
       "yield_rate": 1.0,
       "scrap_rate": 0.0,
       "valid_from": null,
-      "valid_to": null
+      "valid_to": null,
+      "recipe_id": null
+    },
+    {
+      "target_location": "LOC_CODE",
+      "parent_sku": "PARENT_SKU",
+      "child_sku": "OTHER_CHILD_SKU",
+      "quantity": 1.0,
+      "fixed_quantity": null,
+      "line_id": null,
+      "rate_per_hour": null,
+      "yield_rate": null,
+      "scrap_rate": 0.0,
+      "valid_from": null,
+      "valid_to": null,
+      "recipe_id": "RECIPE_B"
     }
   ],
+  "recipes": [
+    {
+      "location": "LOC_CODE",
+      "sku": "PARENT_SKU",
+      "recipe_id": "RECIPE_B",
+      "line_id": "LINE_01",
+      "rate_per_hour": 8.0,
+      "yield_rate": 1.0,
+      "variable_manufacturing_cost": 6.0,
+      "setup_cost": null,
+      "setup_time_hours": null,
+      "min_production_qty": null,
+      "production_lot_size": null,
+      "max_production_qty": null,
+      "valid_from": null,
+      "valid_to": null,
+      "usage": null
+    }
+  ],
+  "firm_recipe_production": [],
   "transport_routes": [
     {
       "from_location": "SRC_LOC",
