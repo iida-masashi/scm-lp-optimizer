@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: with HiGHS
+            key: highs
+            flags: ""
+          - name: Clarabel only
+            key: clarabel
+            flags: --no-default-features
+    name: Test (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the HiGHS build tools
+        if: matrix.key == 'highs'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libclang-dev
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ runner.os }}-${{ matrix.key }}-${{ hashFiles('Cargo.toml') }}
+      - run: cargo test ${{ matrix.flags }}
+
+  docker:
+    name: Docker image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t scm-lp-optimizer .
+      - name: Start the server and ask for its health
+        run: |
+          docker run -d --name app -p 8080:8080 scm-lp-optimizer
+          for _ in $(seq 20); do curl -fsS http://localhost:8080/health && exit 0; sleep 1; done
+          docker logs app
+          exit 1

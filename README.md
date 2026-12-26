@@ -409,7 +409,9 @@ cargo build --release --bins --no-default-features
 cargo test --no-default-features
 ```
 
-openSCM との数値パリティ固定テストは `tests/parity_test.rs`（`tests/parity/*.json`）です。フィクスチャは openSCM の venv で `tests/parity/gen_parity.py` を実行すると再生成できます。パリティテストは `legacy_openscm_parity: true`（openSCM 互換モード）で実行します。`tests/scm_fixes_test.rs` は、互換モードでない既定の挙動（輸送フローの経路配分、解の誤差の扱い、期末在庫評価の上限）の回帰テストです。
+openSCM との数値パリティ固定テストは `tests/parity_test.rs`（`tests/parity/*.json`）です。フィクスチャは、環境変数 `OPENSCM_BACKEND` に openSCM の `backend` フォルダを指定し、openSCM の venv で `tests/parity/gen_parity.py` を実行すると再生成できます。パリティテストは `legacy_openscm_parity: true`（openSCM 互換モード）で実行します。`tests/scm_fixes_test.rs` は、互換モードでない既定の挙動（輸送フローの経路配分、解の誤差の扱い、期末在庫評価の上限）の回帰テストです。
+
+GitHub へのプルリクエストと `master` への反映のたびに、HiGHS あり・なしのテストと Docker イメージのビルドを自動で実行します（`.github/workflows/ci.yml`）。
 
 ビルド完了後、`target/release/` 配下に以下の2つの実行ファイルが生成されます：
 * `scm-lp-cli`（Windows では `scm-lp-cli.exe`）

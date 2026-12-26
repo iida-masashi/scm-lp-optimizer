@@ -1,7 +1,8 @@
 """Generate openSCM-vs-Rust parity fixtures.
 
-Run with the openSCM venv (needs highspy/polars):
-    C:\\Users\\iidam\\gemini\\openSCM\\backend\\.venv\\Scripts\\python.exe tests/parity/gen_parity.py
+Run with the Python of the openSCM venv (needs highspy/polars), with the environment variable
+OPENSCM_BACKEND set to the `backend` folder of openSCM:
+    python tests/parity/gen_parity.py
 
 For each scenario this writes `tests/parity/<name>.json` containing the Rust request payload
 (`request`) and the plan produced by openSCM on the very same inputs (`expected`: per
@@ -9,11 +10,14 @@ For each scenario this writes `tests/parity/<name>.json` containing the Rust req
 request through the Rust optimizer and compares the plans.
 """
 import json
+import os
 import sys
 from datetime import date, timedelta
 from pathlib import Path
 
-OPENSCM = Path(r"C:\Users\iidam\gemini\openSCM\backend")
+if "OPENSCM_BACKEND" not in os.environ:
+    sys.exit("Set OPENSCM_BACKEND to the backend folder of openSCM.")
+OPENSCM = Path(os.environ["OPENSCM_BACKEND"])
 sys.path.insert(0, str(OPENSCM))
 sys.path.insert(0, str(OPENSCM / "tests"))
 
