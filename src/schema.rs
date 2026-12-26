@@ -490,6 +490,9 @@ pub struct ProductionLineRow {
     /// setup starts per week (MILP).
     #[serde(default)]
     pub setup_carryover: bool,
+    /// Item that the line is set up for when the horizon starts (with `setup_carryover`).
+    #[serde(default)]
+    pub setup_item: Option<String>,
 }
 
 /// Bill of Materials row (`master_bom`).

@@ -63,8 +63,8 @@ impl Runs {
     }
 
     /// Runs that lost quantity go down to whole lots, last week first, or to nothing below the minimum. Firm
-    /// quantities stay; they are not part of the lots, and a run with one has no minimum. Returns whether
-    /// anything changed.
+    /// quantities stay; they are not part of the lots, and a run with one has no minimum, nor has one that goes
+    /// on from before the horizon. Returns whether anything changed.
     pub(super) fn cut_to_lots(&self, model: &LpModel, prod_raw: &mut HashMap<PairWeekKey, i64>) -> bool {
         let mut changed = false;
         for r in &self.runs {
@@ -74,7 +74,7 @@ impl Runs {
             let has_firm = firm.iter().any(|&t| made(prod_raw, t) > 0);
             let (min, lot) = model.run_lots(r.p, r.last);
             let total: i64 = free.iter().map(|&t| made(prod_raw, t)).sum();
-            let mut cut = total - round_down_to_lot(total as f64, if has_firm { 0 } else { min }, lot, 0.0);
+            let mut cut = total - round_down_to_lot(total as f64, if has_firm || !r.set_up { 0 } else { min }, lot, 0.0);
             for &t in free.iter().rev().filter(|_| total > 0) {
                 let less = cut.min(made(prod_raw, t));
                 if less > 0 {

@@ -70,7 +70,7 @@
 * **3つのソルバーバックエンド（`config.solver`）**:
   * `"lp"`（既定）: Pure Rust の主双対内点法 [`clarabel`](https://crates.io/crates/clarabel)。C/C++ 依存なし・高速・双対値（Shadow Price）あり。解は内点のため小数を含み、ロット丸めで openSCM と数ユニットずれることがあります。
   * `"highs"`: HiGHS 単体法による LP。**openSCM と同じソルバー**で頂点解が得られ、`tests/parity/` の7シナリオで openSCM の計画と全セル一致します。双対値あり。`milp_time_limit_secs` は `highs` にも効きます。
-  * `"milp"`: HiGHS による MILP。ロット整数 `Z`・最小バッチ/セットアップ binary `Y`（`setup_cost` / `setup_time_hours`、固定の材料消費 `fixed_quantity`、発注の固定費 `fixed_procurement_cost`）、週をまたぐ段取りの引き継ぎ（`lines.setup_carryover`）、輸送手段の台数、数量割引を厳密に扱います。整数で解く週は `discrete_weeks` で項目別に限定できます。大きな問題では、`time_decomposition` で期間ごとに分けて解けます。`milp_time_limit_secs`（既定 60）で打ち切り、その時点の最良解を返します（応答の `status` は `"optimal"` のままで、打ち切りは `run_stats.time_limit_reached` で分かります）。実行可能解が1つも見つかっていなければエラーになります（`highs` も同じ）。双対値は無く、`bottlenecks` は満杯の行を限界値 1.0 で返します。
+  * `"milp"`: HiGHS による MILP。ロット整数 `Z`・最小バッチ/セットアップ binary `Y`（`setup_cost` / `setup_time_hours`、固定の材料消費 `fixed_quantity`、発注の固定費 `fixed_procurement_cost`）、週をまたぐ段取りの引き継ぎ（`lines.setup_carryover`、期首の段取り品目は `setup_item`）、輸送手段の台数、数量割引を厳密に扱います。整数で解く週は `discrete_weeks` で項目別に限定できます。大きな問題では、`time_decomposition` で期間ごとに分けて解けます。`milp_time_limit_secs`（既定 60）で打ち切り、その時点の最良解を返します（応答の `status` は `"optimal"` のままで、打ち切りは `run_stats.time_limit_reached` で分かります）。実行可能解が1つも見つかっていなければエラーになります（`highs` も同じ）。双対値は無く、`bottlenecks` は満杯の行を限界値 1.0 で返します。
   * `highs` / `milp` には CMake・C++ コンパイラ・libclang が必要です（`highs` feature、既定で有効）。不要な環境では `cargo build --release --no-default-features` で Clarabel のみのビルドにできます。
 * **計算速度**:
   * 疎行列（CSC: Compressed Sparse Column）を Rust のメモリ上で直接構築し、プロセス起動や Python オブジェクト生成のオーバーヘッドなしに求解します。ノートPCでの求解時間は、70品目拠点×13週で約30ミリ秒、675品目拠点×26週で約3秒、2,700品目拠点×26週で約21秒です（`lp`。[計測結果](docs/performance.md)）。
