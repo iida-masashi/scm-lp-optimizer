@@ -3,8 +3,7 @@
 
 mod common;
 
-use common::{facts, try_run, weekly, W};
-use scm_lp_optimizer::schema::OptimizeResponsePayload;
+use common::{facts, try_run};
 use serde_json::{json, Value};
 
 /// Plant `P` makes the items from `R` on line `L`: 40 hours, one unit per hour.
@@ -43,7 +42,8 @@ fn solvers_without_setups_warn_and_wrong_input_is_rejected() {
 #[cfg(feature = "highs")]
 mod milp {
     use super::*;
-    use common::{brief, run};
+    use common::{brief, run, weekly, W};
+    use scm_lp_optimizer::schema::{CostBreakdown, OptimizeResponsePayload};
     use std::collections::HashMap;
 
     fn made(r: &OptimizeResponsePayload, sku: &str) -> Vec<f64> {
@@ -170,6 +170,13 @@ mod milp {
         item(&mut v, 0, "max_production_qty", json!(35));
         let resp = run(&v);
         assert_eq!((made(&resp, "A"), starts(&resp, "A")), (vec![25.0, 30.0, 35.0], vec![true, false, false]));
+        // The same for lots, unless weeks without setups are planned in whole lots.
+        item(&mut v, 0, "production_lot_size", json!(45));
+        v["config"]["discrete_weeks"] = json!({"setups": 52});
+        assert_eq!(made(&run(&v), "A"), [25.0, 30.0, 35.0]);
+        v["config"]["discrete_weeks"] = json!({"setups": 2});
+        assert!(try_run(&v).unwrap_err().contains("max_production_qty"));
+        v["config"]["discrete_weeks"] = json!({});
         v["lines"][0]["setup_carryover"] = json!(false);
         assert!(try_run(&v).unwrap_err().contains("max_production_qty"));
     }
@@ -388,7 +395,7 @@ mod milp {
             let at = || format!("{seed}: {v}{}", brief(&resp));
             // Only orders of material are rounded.
             let s = resp.cost_summary.as_ref().unwrap();
-            let own = |c: &scm_lp_optimizer::schema::CostBreakdown| c.production + c.setup + c.shortage_penalty + c.overtime;
+            let own = |c: &CostBreakdown| c.production + c.setup + c.shortage_penalty + c.overtime;
             assert!((own(&s.solver_solution) - own(&s.final_plan)).abs() < 0.1, "{s:?} {}", at());
             assert!(weekly(&resp, "P", "R", |r| r.shortage_qty).iter().all(|&s| s == 0.0), "{}", at());
             assert!(!resp.warnings.iter().any(|w| w.code.contains("firm")), "{}", at());

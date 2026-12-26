@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::super::carryover::carried_items;
 use crate::schema::{ClosureType, ItemLocationRow, LimitType, OptimizeRequestPayload, OptimizerError};
 
@@ -69,9 +71,10 @@ pub fn validate(req: &OptimizeRequestPayload) -> Result<(), OptimizerError> {
         };
         // Where a run goes on over several weeks, its lots are not those of a week.
         let carried = carried_items(req);
-        let later_lots = req.config.discrete_weeks.setups.is_some_and(|s| {
-            req.config.discrete_weeks.production_lots.is_none_or(|lots| lots > s)
-        });
+        let discrete = req.config.discrete_weeks;
+        let weeks = req.facts.iter().map(|f| f.week_start.as_str()).collect::<HashSet<_>>().len();
+        let later_lots =
+            discrete.setups.is_some_and(|s| s < weeks && discrete.production_lots.is_none_or(|lots| lots > s));
         let week_too_small = |r: &&ItemLocationRow| {
             let carried = carried.contains(&(r.location.as_str(), r.sku.as_str()));
             let moq = r.min_production_qty.filter(|_| !carried);
