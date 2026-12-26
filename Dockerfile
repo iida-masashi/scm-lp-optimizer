@@ -9,11 +9,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# Copy manifest and build dependencies first for layer caching
+# Dependencies (HiGHS takes most of the time) in a layer of their own: it is rebuilt only when Cargo.toml changes.
 COPY Cargo.toml ./
-COPY src ./src
+RUN mkdir -p src/bin && touch src/lib.rs \
+    && echo 'fn main() {}' | tee src/bin/server.rs > src/bin/cli.rs \
+    && cargo build --release --bin scm-lp-server --bin scm-lp-cli
 
-RUN cargo build --release --bin scm-lp-server --bin scm-lp-cli
+# The copied files can be older than the placeholders above; `touch` makes cargo build them.
+COPY src ./src
+RUN find src -name '*.rs' -exec touch {} + \
+    && cargo build --release --bin scm-lp-server --bin scm-lp-cli
 
 FROM debian:bookworm-slim AS runtime
 
