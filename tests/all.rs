@@ -3,6 +3,7 @@
 
 mod common;
 
+mod clarabel_fixed_columns_test;
 mod cost_summary_test;
 mod cost_tiers_test;
 mod demand_priority_test;
