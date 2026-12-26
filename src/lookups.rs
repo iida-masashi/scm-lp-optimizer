@@ -119,6 +119,7 @@ impl MasterLookups {
 
     /// `bom`: structure, and line, rate and yield of the made items.
     fn add_bom(&mut self, bom: &[BomRow]) {
+        let day = |d: &Option<String>| d.as_deref().map(str::trim).filter(|d| !d.is_empty()).map(str::to_string);
         for r in bom {
             let rate_key = (r.target_location.clone(), r.parent_sku.clone());
             self.bom_keys.insert(rate_key.clone());
@@ -145,8 +146,8 @@ impl MasterLookups {
                 rate_per_hour: r.rate_per_hour.filter(|&v| v > 0.0),
                 yield_rate: r.yield_rate.filter(|&v| v > 0.0 && v <= 1.0),
                 line_id: r.line_id.clone(),
-                valid_from: r.valid_from.clone(),
-                valid_to: r.valid_to.clone(),
+                valid_from: day(&r.valid_from),
+                valid_to: day(&r.valid_to),
             });
         }
     }

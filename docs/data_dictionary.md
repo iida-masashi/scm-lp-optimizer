@@ -689,6 +689,8 @@
 | `prebuild_limit_exceeded` | 確定数量やロットの丸めのために、在庫が `prebuild_max_weeks` の上限を超えた |
 | `class_factor_ignored` | 利益最大化のため、需要区分の `shortage_penalty_factor` を使っていない |
 | `quota_not_applied` / `lead_time_not_applied` / `cost_tier_not_applied` | 対象の生産・経路・調達が計画にないため、行を無視した |
+| `bom_not_valid` | 生産開始週に有効な `bom` の行がない週があり、その週は生産しない計画にした。品目ごとに1件で、`week` は最初の完成週 |
+| `firm_production_without_bom` | 確定した生産の開始週に有効な `bom` の行がない。数量は残し、部材の消費は計上していない |
 | `safety_stock_capped` | 安全在庫の目標が最大在庫を超えるため、最大在庫まで下げた |
 | `limit_not_met` | 確定数量やロット、能力や材料の不足のために、在庫・総入庫・輸送量・荷役・台数の上限、または総入庫・変動幅の下限を守れなかった |
 | `limit_not_applied` | 対象が計画にない、または日付が計画週の開始日でないため、上限や休業の行を無視した |
@@ -781,6 +783,7 @@
 
 - ISO 日付（`YYYY-MM-DD`、両端含む）。省略した側は無期限。
 - 親の完成週 `tp` に対し、着手週 `weeks[max(0, tp - production_lt)]` が範囲内の行だけを有効とする（在庫収支・需要伝播・供給原価・後処理の全てで同じ判定）。
+- 有効な行が1つもない週に着手する生産は計画しない（警告 `bom_not_valid`）。確定した数量は残す（警告 `firm_production_without_bom`）。`legacy_openscm_parity: true` では、openSCM と同じく部材を消費せずに生産する。
 - `rate_per_hour` と `yield_rate` も、着手週に有効な行の値を使う。有効な行に値がなければ、BOM の最初の行の値を使う。供給原価の計算には、BOM の最初の行の値を使う。
 
 ## 確定セルと後処理

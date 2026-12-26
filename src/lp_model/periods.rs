@@ -3,7 +3,7 @@
 //!
 //! The week in which production, a shipment or an order STARTS decides which values apply.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{Duration, NaiveDate};
 
@@ -131,10 +131,12 @@ pub fn apply(model: &mut LpModel, req: &OptimizeRequestPayload) {
     apply_rates(model);
 }
 
-/// Rate and yield per completion week of the items whose BOM rows have validity windows: those of the
-/// first row valid in the start week that gives a value, otherwise the item's general ones.
+/// Of the items whose BOM rows have validity windows: rate and yield per completion week (those of the first
+/// row valid in the start week that gives a value, otherwise the item's general ones), and the weeks without
+/// a valid row.
 fn apply_rates(model: &mut LpModel) {
     let mut out = HashMap::new();
+    let mut without_bom = HashSet::new();
     for (p, pair) in model.all_pairs.iter().enumerate().filter(|(_, pair)| pair.can_produce) {
         let own = |r: &&crate::lookups::EnrichedBomRow| r.target_location == pair.location && r.parent_sku == pair.sku;
         let rows: Vec<_> = model.lookups.bom_list.iter().filter(own).collect();
@@ -152,6 +154,9 @@ fn apply_rates(model: &mut LpModel) {
                     r.valid_from.as_ref().is_none_or(|f| cut(f).as_str() <= day)
                         && r.valid_to.as_ref().is_none_or(|t| cut(t).as_str() >= day)
                 };
+                if !rows.iter().any(|r| valid(&r)) {
+                    without_bom.insert((p, t));
+                }
                 let find = |f: fn(&crate::lookups::EnrichedBomRow) -> Option<f64>| rows.iter().filter(valid).find_map(|r| f(r));
                 let yield_rate = find(|r| r.yield_rate);
                 let rate = find(|r| r.rate_per_hour)
@@ -163,6 +168,36 @@ fn apply_rates(model: &mut LpModel) {
         out.insert(p, weekly);
     }
     model.weekly_rates = out;
+    model.without_bom = without_bom;
+}
+
+/// Weeks in which a BOM without a valid row keeps an item from being made, and firm quantities in such weeks.
+/// Needs the protected cells.
+pub(super) fn missing_bom_warnings(model: &LpModel) -> Vec<ModelWarning> {
+    let mut cells: Vec<(usize, usize)> = model.without_bom.iter().copied().collect();
+    cells.sort_unstable();
+    let firm = |&(p, t): &(usize, usize)| model.protected_p.contains(&(p, t));
+    let made = |&(p, t): &(usize, usize)| model.fact(p, t).is_some_and(|r| r.production_qty > 0);
+    let (firm_cells, open): (Vec<_>, Vec<_>) = cells.into_iter().partition(firm);
+    let firm_cells: Vec<_> = firm_cells.into_iter().filter(made).collect();
+    let open: Vec<_> = open.into_iter().filter(|&(p, t)| !model.start_blocked(p, t)).collect();
+    let mut out = Vec::new();
+    for (code, cells, text) in [
+        ("bom_not_valid", open, "生産開始週に有効な部品表（bom の valid_from / valid_to）の行がないため、生産しない計画にしました"),
+        ("firm_production_without_bom", firm_cells, "生産開始週に有効な部品表の行がないため、確定した生産の部材の消費を計上していません"),
+    ] {
+        for item in cells.chunk_by(|a, b| a.0 == b.0) {
+            let (p, first) = item[0];
+            out.push(ModelWarning {
+                code: code.to_string(),
+                location: Some(model.all_pairs[p].location.clone()),
+                sku: Some(model.all_pairs[p].sku.clone()),
+                week: Some(model.weeks[first].clone()),
+                message: format!("{text}（最初の完成週 {}、合計 {} 週）。", model.weeks[first], item.len()),
+            });
+        }
+    }
+    out
 }
 
 fn drawn(starts: Option<&Starts>, t: usize, lt: i64, t_len: usize) -> Vec<usize> {
@@ -181,8 +216,13 @@ impl LpModel {
         }
     }
 
-    /// Nothing can be planned to finish in week `t`: inside the lead time, or no start leads there.
+    /// Nothing can be planned to finish in week `t`: no valid BOM, inside the lead time, or no start leads there.
     pub fn production_blocked(&self, p: usize, t: usize) -> bool {
+        self.without_bom.contains(&(p, t)) || self.start_blocked(p, t)
+    }
+
+    /// [`LpModel::production_blocked`] for other reasons than the BOM.
+    fn start_blocked(&self, p: usize, t: usize) -> bool {
         if self.substitution.supply_blocked(p, t) {
             return true;
         }

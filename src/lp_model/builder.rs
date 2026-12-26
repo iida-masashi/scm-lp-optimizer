@@ -189,6 +189,7 @@ pub fn build_lp_model(req: &OptimizeRequestPayload) -> Result<Option<LpModel>, O
         protected_r: HashSet::new(),
         protected_e: HashSet::new(),
         has_firm_cells: false,
+        without_bom: HashSet::new(),
         relax_firm: false,
         zero_tol: if req.config.legacy_openscm_parity { super::ZERO_TOL } else { super::PLAN_ZERO_TOL },
         legacy: req.config.legacy_openscm_parity,
@@ -285,6 +286,8 @@ fn apply_settings(model: &mut LpModel, req: &OptimizeRequestPayload, need: &[Vec
     model.protected_r = firm.protected_r;
     model.protected_e = firm.protected_e;
     model.has_firm_cells = firm.has_firm_cells;
+    let without_bom = periods::missing_bom_warnings(model);
+    model.warnings.extend(without_bom);
     freeze::set_need(model);
     logistics::apply(model, req);
     limits::apply(model, req)?;
