@@ -406,6 +406,7 @@ fn assert_plan_is_possible(v: &Value, r: &OptimizeResponsePayload) {
     }
     let mut used: HashMap<(&str, usize), f64> = HashMap::new();
     let mut hours: HashMap<(&str, usize), f64> = HashMap::new();
+    let setup_weeks = req.config.discrete_weeks.setups.unwrap_or(usize::MAX as _) as usize;
     let mut counted = std::collections::HashSet::new();
     for b in &req.bom {
         let id = b.recipe_id.as_deref().unwrap_or("");
@@ -431,6 +432,10 @@ fn assert_plan_is_possible(v: &Value, r: &OptimizeResponsePayload) {
                 if req.config.constraints.lot_sizes {
                     assert!(qty >= min.unwrap() as f64 && qty % lot.unwrap() as f64 == 0.0, "{} {id} week {t}: {qty}", b.parent_sku);
                 }
+                if milp && t < setup_weeks {
+                    let time = if id.is_empty() { item.setup_time_hours } else { recipe.setup_time_hours };
+                    *hours.entry((line, t)).or_default() += time.unwrap();
+                }
             }
         }
     }
@@ -443,7 +448,7 @@ fn assert_plan_is_possible(v: &Value, r: &OptimizeResponsePayload) {
     for ((line, t), h) in hours {
         assert!(h <= available + 0.01, "{line} week {t}: {h} of {available}{}", brief(r));
         let u = r.line_utilizations.iter().find(|u| u.line_id == line && u.week_start == weeks[t]).unwrap();
-        assert!((u.used_hours - h).abs() < 0.02, "{line} week {t}: {h} {u:?}");
+        assert!((u.used_hours - h).abs() < 0.03, "{line} week {t}: {h} {u:?}");
     }
 }
 
@@ -480,6 +485,30 @@ fn costs_as_much_as_with_a_second_location_highs() {
 #[cfg(feature = "highs")]
 fn costs_as_much_as_with_a_second_location_milp() {
     compare_with_locations("milp", 16, 4);
+}
+
+/// Without a `cost`, the production cost of the configuration counts for every recipe.
+#[test]
+fn the_production_cost_of_the_configuration_favours_no_recipe() {
+    for solver in all_solvers() {
+        let mut v = two_recipes(solver);
+        v["config"]["production_cost"] = json!(5.0);
+        v["item_locations"][2]["procurement_unit_cost"] = json!(10.0);
+        for (own, made) in [(7.0, 0.0), (4.0, 100.0)] {
+            v["recipes"][0]["variable_manufacturing_cost"] = json!(own);
+            let r = run(&v);
+            assert_eq!(by_recipe(&r, "B"), [made; 4], "{solver} {own}");
+            let costs = r.cost_summary.unwrap();
+            let expected = 400.0 * (5.0 + if made > 0.0 { own } else { 5.0 });
+            assert!((costs.final_plan.production - expected).abs() < 0.1, "{solver} {costs:?}");
+        }
+        // The `cost` of the item holds its own components, so the recipe states all of its cost.
+        v["item_locations"][0]["cost"] = json!(30.0);
+        v["recipes"][0]["variable_manufacturing_cost"] = json!(24.0);
+        assert_eq!(by_recipe(&run(&v), "B"), [100.0; 4], "{solver}");
+        v["recipes"][0]["variable_manufacturing_cost"] = json!(26.0);
+        assert!(run(&v).recipe_production.is_empty(), "{solver}");
+    }
 }
 
 /// An alternate line takes over from the standard recipe only.

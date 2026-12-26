@@ -25,6 +25,17 @@ pub struct LineSetup {
     pub col: usize,
 }
 
+/// A setup that takes time from the capacity of a line if its binary `col` is 1.
+#[derive(Debug, Clone, Copy)]
+pub struct SetupTime {
+    pub maker: usize,
+    /// As in [`LineSetup`].
+    pub alternate: Option<usize>,
+    pub t: usize,
+    pub col: usize,
+    pub hours: f64,
+}
+
 /// Setup state of an item on a line with `setup_carryover`.
 #[derive(Debug, Clone)]
 pub struct CarryCols {

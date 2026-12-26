@@ -44,7 +44,7 @@
 
 - **下限**: 使う製法ごとに守る。品目と製法の両方に下限があれば、大きいほうを使う。
 - **上限**: `item_locations.max_production_qty` は全製法の合計、`recipes.max_production_qty` はその製法だけに効く。
-- **加工費**: 標準の製法の `item_locations.cost` は部材費を含む標準原価で、部材費を引いた残りを加工費として使っている。`cost` がなければ `config.production_cost` を使う。追加の製法では部材が違うため、部材費を含まない加工費を直接入れる。部材費は、部材の調達や生産の費用として計画に入る。
+- **加工費**: 標準の製法の `item_locations.cost` は部材費を含む標準原価で、部材費を引いた残りを加工費として使っている。`cost` がなければ `config.production_cost` を使う。追加の製法では部材が違うため、部材費を含まない加工費を直接入れる。`cost` がない品目では、追加の製法にも `config.production_cost` を足し、同じ基準で比べる。部材費は、部材の調達や生産の費用として計画に入る。
 - **リードタイム**: `item_locations.production_lt` を全製法で共通に使う。
 - **代替ライン**: `line_eligibility` は標準の製法だけに効く。追加の製法を別のラインでも作れるときは、製法をもう1つ登録する。
 - **確定数量**: 確定した週の `production_qty` は、標準の製法で作るとみなす。追加の製法で確定した分は、新しい表 `firm_recipe_production`（`location`、`sku`、`recipe_id`、`week_start`、`qty`）で渡す。確定数量を超えたらエラーにする。

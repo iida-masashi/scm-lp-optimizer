@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use crate::lp_model::{FormulatedLp, LpModel};
 use crate::schema::{FactRow, ModelWarning, OptimizeRequestPayload, PlanEditRow};
 
-pub use capacity_clip::clip_by_capacity;
+pub use capacity_clip::{clip_by_capacity, AlternateSplit};
 pub use excess_clip::clip_excess_inventory;
 pub(crate) use excess_clip::{bom_out_qty, transport_out_qty};
 mod substitution;
@@ -43,6 +43,8 @@ pub struct PostprocessOutput {
     pub ship_out: HashMap<PairWeekKey, i64>,
     /// Per-lane shipments of destinations planned per route.
     pub lanes: Lanes,
+    /// With setups that take time from the lines: production on alternate lines, before further cuts.
+    pub alternate: Option<AlternateSplit>,
     /// Production runs on lines that keep their setup.
     pub runs: Runs,
     /// Demand covered per edge of `model.substitution` and week.
@@ -67,9 +69,10 @@ pub fn extract_postprocess_output(
     }
     rounding::restore_firmed_cells(model, &mut prod_raw, &mut replen_out, &mut release_out);
     let runs = Runs::new(x, lp, model);
+    let mut alternate = None;
     if model.production_capacity_on {
         let lp_use = capacity_clip::LpUse::new(x, lp, model);
-        capacity_clip::clip_with_lp_use(&mut prod_raw, model, &lp_use);
+        alternate = capacity_clip::clip_with_lp_use(&mut prod_raw, model, &lp_use);
     }
 
     let mut ship_out = rounding::build_initial_ship_out(x, model);
@@ -120,6 +123,7 @@ pub fn extract_postprocess_output(
         release_out,
         ship_out,
         lanes,
+        alternate,
         runs,
         substitution,
         warnings,

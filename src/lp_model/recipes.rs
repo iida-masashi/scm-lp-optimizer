@@ -199,6 +199,10 @@ fn resolve(
 ) -> Result<Recipe, OptimizerError> {
     let key = model.key(p);
     let id = r.recipe_id.trim();
+    // Without a cost of the item, the standard recipe has the default production cost on top of its own.
+    let has_cost = model.lookups.cost_map.contains_key(&key) || model.value_added_map.contains_key(&key);
+    let default_cost = if has_cost { 0.0 } else { req.config.production_cost };
+    let cost = r.variable_manufacturing_cost.map(|own| own + default_cost);
     let general_yield = model.lookups.yield_map.get(&key).copied().unwrap_or(1.0);
     let standard_yield = |t: usize| general_yield / model.yield_factor(p, t);
     let own_yield = |t: usize| r.yield_rate.map_or_else(|| standard_yield(t), |y| normalize_yield_rate(Some(y)));
@@ -258,8 +262,8 @@ fn resolve(
         line: day(&r.line_id).map(str::to_string).or_else(|| model.lookups.sku_to_line.get(&key).cloned()),
         lots,
         max: max.map(|max| round_down_to_lot(max as f64, lots.0, lots.1, 0.0) as f64),
-        cost: r.variable_manufacturing_cost,
-        extra: r.variable_manufacturing_cost.map_or(0.0, |own| own - compute_pair_cost(model, p, &req.config, 0).prod),
+        cost,
+        extra: cost.map_or(0.0, |own| own - compute_pair_cost(model, p, &req.config, 0).prod),
         setup_cost: r.setup_cost.unwrap_or_else(|| model.setup_cost(p)),
         setup_time: r.setup_time_hours.unwrap_or_else(|| model.setup_time(p)),
         valid: (0..model.t_len).map(|t| auto && has_bom[t] && covers(day(&r.valid_from), day(&r.valid_to), t)).collect(),
