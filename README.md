@@ -400,7 +400,7 @@ CLI の `--objective` は入力 JSON の `config.profit_maximization` より優�
 
 ```bash
 # 全テストスイート（ゴールデンテスト・能力ボトルネック検証・週次カレンダー検証等）の実行
-cargo test --release
+cargo test
 
 # リリースバイナリ（scm-lp-cli, scm-lp-server）のビルド
 cargo build --release --bins
