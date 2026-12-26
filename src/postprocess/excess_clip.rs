@@ -16,6 +16,7 @@ pub fn clip_excess_inventory(
     lanes: &Lanes,
     model: &LpModel,
     default_buffer_ratio: f64,
+    extra_out: &[Vec<f64>],
 ) {
     let order = lanes.consumer_first_order(model);
 
@@ -24,15 +25,15 @@ pub fn clip_excess_inventory(
             continue;
         }
         let key = model.key(p);
-        let (p_moq, p_lot) = model.production_lots(p);
-        if p_lot <= 1 {
+        if model.lookups.production_lot_map.get(&key).map_or(1, |l| l.1) <= 1 {
             continue;
         }
         let pair_ratio = *model.lookups.buffer_ratio_map.get(&key).unwrap_or(&default_buffer_ratio);
         let mut inv = *model.lookups.init_inv_map.get(&key).unwrap_or(&0.0);
 
         for t in 0..model.t_len {
-            let sales = model.fact(p, t).map(|r| r.sales_qty).unwrap_or(0.0);
+            let extra = extra_out.get(p).map_or(0.0, |e| e[t]);
+            let sales = model.fact(p, t).map(|r| r.sales_qty).unwrap_or(0.0) + extra;
             let transport_out = transport_out_qty(model, lanes, ship_out, p, t);
             let bom_out = bom_out_qty(model, prod_raw, p, t);
             let mut replen = *replen_out.get(&(p, t)).unwrap_or(&0) as f64;
@@ -43,7 +44,12 @@ pub fn clip_excess_inventory(
 
             let mut prod = *prod_raw.get(&(p, t)).unwrap_or(&0);
             let target = model.target_inv[p][t];
-            if target > 0.0 && !model.protected_p.contains(&(p, t)) {
+            let may_cut = !model.protected_p.contains(&(p, t))
+                && !model.limits.receipt_min.contains_key(&(p, t))
+                && !model.limits.production_min.contains_key(&(p, t))
+                && !keeps_line_busy(model, &key);
+            let (p_moq, p_lot) = model.production_lots(p, t);
+            if target > 0.0 && may_cut && p_lot > 1 {
                 prod = shave_lots(prod, inv, &flows, target * pair_ratio, p_moq, p_lot);
             }
             prod_raw.insert((p, t), prod);
@@ -53,6 +59,12 @@ pub fn clip_excess_inventory(
             }
         }
     }
+}
+
+/// The item's line has a minimum usage, so its production is not only for stock.
+fn keeps_line_busy(model: &LpModel, key: &(String, String)) -> bool {
+    let line = model.lookups.sku_to_line.get(key);
+    line.is_some_and(|l| model.soft.min_usage.contains_key(&(key.0.clone(), l.clone())))
 }
 
 /// Week-`t` flows of a pair other than its own production.
@@ -104,6 +116,11 @@ pub(crate) fn bom_out_qty(model: &LpModel, prod_raw: &HashMap<PairWeekKey, i64>,
     let mut out = 0.0;
     for (parent_p, tp, qty) in model.bom_draws(p, t) {
         out += qty * (*prod_raw.get(&(parent_p, tp)).unwrap_or(&0) as f64);
+    }
+    for (parent_p, tp, qty) in model.bom_fixed_draws(p, t) {
+        if *prod_raw.get(&(parent_p, tp)).unwrap_or(&0) > 0 {
+            out += qty;
+        }
     }
     out
 }

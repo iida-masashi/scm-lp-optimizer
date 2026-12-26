@@ -1,10 +1,11 @@
 //! Post-processing of the LP solution into an integer plan (`solver._extract_results`):
 //! lot rounding -> firmed cells -> capacity clip -> transport/BOM supply clip -> excess clip ->
-//! write-back to the facts rows.
+//! weekly limits -> write-back to the facts rows.
 
 mod capacity_clip;
 mod excess_clip;
 mod lanes;
+mod limit_clip;
 mod rounding;
 mod transport_clip;
 
@@ -16,6 +17,8 @@ use crate::schema::{FactRow, ModelWarning, OptimizeRequestPayload, PlanEditRow};
 pub use capacity_clip::clip_by_capacity;
 pub use excess_clip::clip_excess_inventory;
 pub(crate) use excess_clip::{bom_out_qty, transport_out_qty};
+mod substitution;
+
 pub use lanes::Lanes;
 pub(crate) use lanes::split_by_weight;
 pub use rounding::round_lp_solution;
@@ -34,8 +37,10 @@ pub struct PostprocessOutput {
     pub replen_out: HashMap<PairWeekKey, i64>,
     pub release_out: HashMap<PairWeekKey, i64>,
     pub ship_out: HashMap<PairWeekKey, i64>,
-    /// Per-lane shipments of dynamic-sourcing destinations.
+    /// Per-lane shipments of destinations planned per route.
     pub lanes: Lanes,
+    /// Demand covered per edge of `model.substitution` and week.
+    pub substitution: Vec<Vec<f64>>,
     pub warnings: Vec<ModelWarning>,
 }
 
@@ -50,15 +55,44 @@ pub fn extract_postprocess_output(
     req: &OptimizeRequestPayload,
 ) -> PostprocessOutput {
     let (mut prod_raw, mut replen_out, mut release_out) = round_lp_solution(x, model);
+    let mut warnings: Vec<ModelWarning> = Vec::new();
+    if !model.legacy {
+        rounding::clip_procurement_to_capacity(model, &mut replen_out, &mut release_out, &mut warnings);
+    }
     rounding::restore_firmed_cells(model, &mut prod_raw, &mut replen_out, &mut release_out);
-    clip_by_capacity(&mut prod_raw, model);
+    if model.production_capacity_on {
+        let lp_use = capacity_clip::LpUse::new(x, lp, model);
+        capacity_clip::clip_with_lp_use(&mut prod_raw, model, &lp_use);
+    }
 
     let mut ship_out = rounding::build_initial_ship_out(x, model);
-    let mut lanes = Lanes::build(x, lp, model, req.config.legacy_openscm_parity, &ship_out);
-    let mut warnings: Vec<ModelWarning> = Vec::new();
-    clip_transport_to_supply(&mut prod_raw, &mut replen_out, &mut ship_out, &mut lanes, x, model, &mut warnings);
-    clip_excess_inventory(&mut prod_raw, &replen_out, &ship_out, &lanes, model, DEFAULT_EXCESS_BUFFER_RATIO);
+    let mut lanes = Lanes::build(x, lp, model, &mut ship_out, &mut replen_out);
+    let mut supply_warnings = Vec::new();
+    let extra_out = substitution::extra_outflow(x, lp, model);
+    clip_transport_to_supply(&mut prod_raw, &mut replen_out, &mut ship_out, &mut lanes, x, model, &mut supply_warnings);
+    clip_excess_inventory(&mut prod_raw, &replen_out, &ship_out, &lanes, model, DEFAULT_EXCESS_BUFFER_RATIO, &extra_out);
+    let mut limit_warnings = Vec::new();
+    let loaded = if crate::lp_model::discrete::is_milp(req) { limit_clip::planned_vehicles(x, lp, model) } else { Vec::new() };
+    let handling = model.handling.iter().any(|h| h.cap.iter().any(Option::is_some));
+    if !model.limits.is_empty() || handling || !loaded.is_empty() {
+        let mut plan = limit_clip::Plan {
+            model,
+            x,
+            prod_raw: &mut prod_raw,
+            replen_out: &mut replen_out,
+            release_out: &mut release_out,
+            ship_out: &mut ship_out,
+            lanes: &mut lanes,
+            lp,
+            loaded,
+            extra_out: &extra_out,
+        };
+        limit_clip::fit_to_limits(&mut plan, &mut supply_warnings, &mut limit_warnings);
+    }
+    warnings.append(&mut supply_warnings);
+    warnings.append(&mut limit_warnings);
 
+    let substitution = substitution::plan_flows(x, lp, model, &prod_raw, &replen_out, &ship_out, &lanes);
     let (updated_facts, edits) =
         write_back_facts_and_edits(model, req, &prod_raw, &replen_out, &release_out);
 
@@ -70,6 +104,7 @@ pub fn extract_postprocess_output(
         release_out,
         ship_out,
         lanes,
+        substitution,
         warnings,
     }
 }
@@ -127,7 +162,7 @@ fn write_back_facts_and_edits(
     let mut opt_map: HashMap<(String, String, String), (i64, i64, i64)> =
         HashMap::with_capacity(model.n * t_len);
     for (p, pair) in model.all_pairs.iter().enumerate() {
-        for (t, w) in model.weeks.iter().enumerate() {
+        for (t, w) in model.weeks.iter().enumerate().filter(|&(t, _)| !model.freeze.outside.contains(&(p, t))) {
             opt_map.insert(
                 (pair.location.clone(), pair.sku.clone(), w.clone()),
                 (

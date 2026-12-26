@@ -3,3 +3,4 @@ Cargo.lock
 *.pdb
 .DS_Store
 .env
+/docs/sap_apo_snp/

@@ -37,6 +37,7 @@ fn line(loc: &str, id: &str, cap: f64) -> ProductionLineRow {
         line_id: id.to_string(),
         max_capacity: cap,
         available_hours_per_week: None,
+        ..Default::default()
     }
 }
 
@@ -52,6 +53,7 @@ fn bom(loc: &str, parent: &str, child: &str, qty: f64, line_id: &str) -> BomRow 
         scrap_rate: None,
         valid_from: None,
         valid_to: None,
+        ..Default::default()
     }
 }
 

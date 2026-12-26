@@ -50,6 +50,7 @@ fn request() -> OptimizeRequestPayload {
             line_id: "L1".to_string(),
             max_capacity: 1000.0,
             available_hours_per_week: None,
+            ..Default::default()
         }],
         bom: vec![BomRow {
             target_location: "PLANT".to_string(),
@@ -62,6 +63,7 @@ fn request() -> OptimizeRequestPayload {
             scrap_rate: Some(0.0),
             valid_from: None,
             valid_to: None,
+            ..Default::default()
         }],
         item_locations: vec![
             ItemLocationRow {
@@ -85,6 +87,7 @@ fn request() -> OptimizeRequestPayload {
             max_storage_capacity: None,
             allocation_priority: Some(1),
             storage_capacity_uom: None,
+            ..Default::default()
         }],
         ..Default::default()
     }

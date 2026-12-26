@@ -2,8 +2,9 @@
 
 use std::collections::HashMap;
 
-use crate::lookups::apply_lot_sizing;
+use crate::lookups::{apply_lot_sizing, round_down_to_lot};
 use crate::lp_model::{var_idx, LpModel, SLOT_E, SLOT_P, SLOT_R};
+use crate::schema::ModelWarning;
 
 use super::PairWeekKey;
 
@@ -26,29 +27,85 @@ pub fn round_lp_solution(
 
     // Interior-point noise around 0 must not be rounded up to a whole MOQ / lot.
     for p in 0..model.n {
-        let (p_min, p_lot) = model.production_lots(p);
-        let (s_min, s_lot) = model.shipping_lots(p);
-        let (r_min, r_lot) = model.procurement_lots(p);
-
         for t in 0..t_len {
+            let (p_min, p_lot) = model.production_lots(p, t);
+            let (r_min, r_lot) = model.procurement_lots(p, t);
             let prod = model.plan_value(x[var_idx(p, t, SLOT_P, t_len)]);
             let ext = model.plan_value(x[var_idx(p, t, SLOT_E, t_len)]);
             prod_raw.insert((p, t), apply_lot_sizing(prod, p_min, p_lot));
-            release_out.insert((p, t), apply_lot_sizing(ext, r_min, r_lot));
+            let fixed = model.freeze.orders.get(&(p, t)).copied();
+            release_out.insert((p, t), fixed.unwrap_or_else(|| apply_lot_sizing(ext, r_min, r_lot)));
         }
 
+        let arrivals = rounded_arrivals(x, model, p);
         for t in 0..t_len {
-            let replen = model.plan_value(x[var_idx(p, t, SLOT_R, t_len)]);
             let received = model
                 .order_week(p, t)
                 .map(|t_order| *release_out.get(&(p, t_order)).unwrap_or(&0))
                 .unwrap_or(0);
-            let shipped = apply_lot_sizing(replen, s_min, s_lot);
-            replen_out.insert((p, t), shipped + received);
+            replen_out.insert((p, t), arrivals[t] + received);
         }
     }
 
     (prod_raw, replen_out, release_out)
+}
+
+/// Transport arrivals of `p` per week in whole lots. Where supply is shared out by a rule, what rounding up
+/// adds in one week is taken off the next ones, so that it does not add up to a different share.
+fn rounded_arrivals(x: &[f64], model: &LpModel, p: usize) -> Vec<i64> {
+    let (mut planned, mut rounded) = (0.0, 0);
+    (0..model.t_len)
+        .map(|t| {
+            let (min, lot) = model.shipping_lots(p, t);
+            let mut qty = model.plan_value(x[var_idx(p, t, SLOT_R, model.t_len)]);
+            planned += qty;
+            if model.freeze.fair && min <= 1 && lot <= 1 {
+                qty = model.plan_value(planned - rounded as f64);
+            }
+            let q = apply_lot_sizing(qty, min, lot);
+            rounded += q;
+            q
+        })
+        .collect()
+}
+
+/// Rounding orders up to whole lots can exceed the weekly procurement capacity the LP respected:
+/// cut such an order to the largest quantity that fits (whole lots, 0 below the MOQ) together with
+/// its arrival. Firm purchases are never cut; the supply clip then adjusts what the material feeds.
+pub(super) fn clip_procurement_to_capacity(
+    model: &LpModel,
+    replen_out: &mut HashMap<PairWeekKey, i64>,
+    release_out: &mut HashMap<PairWeekKey, i64>,
+    warnings: &mut Vec<ModelWarning>,
+) {
+    for p in 0..model.n {
+        let Some(&cap) = model.lookups.procurement_capacity_map.get(&model.key(p)) else {
+            continue;
+        };
+        for te in 0..model.t_len {
+            let (moq, lot) = model.procurement_lots(p, te);
+            let ordered = *release_out.get(&(p, te)).unwrap_or(&0);
+            if model.protected_e.contains(&(p, te)) || ordered as f64 <= cap + model.zero_tol {
+                continue;
+            }
+            let keep = round_down_to_lot(cap, moq, lot, model.zero_tol);
+            release_out.insert((p, te), keep);
+            let arrival = model.order_arrival(p, te);
+            if let Some(r) = arrival.and_then(|t| replen_out.get_mut(&(p, t))) {
+                *r -= ordered - keep;
+            }
+            let pair = &model.all_pairs[p];
+            warnings.push(ModelWarning {
+                code: "procurement_clipped_to_capacity".to_string(),
+                location: Some(pair.location.clone()),
+                sku: Some(pair.sku.clone()),
+                week: Some(model.weeks[te].clone()),
+                message: format!(
+                    "ロットに切り上げた発注 {ordered} が週次調達能力 {cap} を超えるため、{keep} に減らしました。"
+                ),
+            });
+        }
+    }
 }
 
 /// Firmed cells keep their committed quantities, whatever the LP rounding produced.
@@ -80,10 +137,8 @@ pub(super) fn build_initial_ship_out(x: &[f64], model: &LpModel) -> HashMap<Pair
     let t_len = model.t_len;
     let mut ship_out: HashMap<PairWeekKey, i64> = HashMap::with_capacity(model.n * t_len);
     for p in 0..model.n {
-        let (s_min, s_lot) = model.shipping_lots(p);
-        for t in 0..t_len {
-            let r_pos = model.plan_value(x[var_idx(p, t, SLOT_R, t_len)]);
-            ship_out.insert((p, t), apply_lot_sizing(r_pos, s_min, s_lot));
+        for (t, q) in rounded_arrivals(x, model, p).into_iter().enumerate() {
+            ship_out.insert((p, t), q);
         }
     }
     // Firmed receipts: shipping part = committed quantity minus the firm purchase arrival.

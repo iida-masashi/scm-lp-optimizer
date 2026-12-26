@@ -1,6 +1,22 @@
+pub mod balance;
 pub mod builder;
+pub mod capacity;
 pub mod cost;
+pub mod demand;
 pub mod formulator;
+pub mod freeze;
+pub mod discrete;
+pub mod limits;
+pub mod logistics;
+pub mod lp;
+pub mod objective;
+pub mod periods;
+pub mod routes;
+pub mod shelf_life;
+pub mod soft;
+pub mod sourcing;
+pub mod substitution;
+pub mod tiers;
 
 use crate::graph::BomWindows;
 use crate::lookups::{CapacityCalendar, MasterLookups};
@@ -11,9 +27,12 @@ use std::collections::{HashMap, HashSet};
 pub use builder::build_lp_model;
 pub use cost::{
     compute_pair_cost, compute_supply_unit_costs, compute_value_added_costs, profit_warnings,
-    PairCost,
+    shortage_penalty_warnings, PairCost,
 };
-pub use formulator::{apply_relax_firm, formulate_lp, FormulatedLp, SparseRow};
+pub use limits::Limits;
+pub use soft::SoftLimits;
+pub use formulator::{apply_relax_firm, formulate_lp};
+pub use lp::{FormulatedLp, LineSetup, SparseRow};
 
 pub const V_SLOTS: usize = 6;
 pub const SLOT_P: usize = 0;
@@ -28,6 +47,18 @@ pub fn var_idx(p: usize, t: usize, v: usize, t_len: usize) -> usize {
     p * t_len * V_SLOTS + t * V_SLOTS + v
 }
 
+/// Route behind a `transport_edges` entry.
+#[derive(Debug, Clone, Copy)]
+pub struct EdgeRoute {
+    /// Index in the request's `transport_routes`.
+    pub route: usize,
+    /// Fixed share of the destination's arrivals (quota share; 1 for the single-source winner,
+    /// 0 for the other routes of a dynamic destination).
+    pub mult: f64,
+    /// `(moq, lot_size)` of the route.
+    pub lots: (i64, i64),
+}
+
 /// Tuple describing a `(location, sku)` planning node (`all_pairs[p]`).
 #[derive(Debug, Clone)]
 pub struct PairNode {
@@ -36,6 +67,34 @@ pub struct PairNode {
     pub can_produce: bool,
     pub can_replenish: bool,
     pub can_procure: bool,
+}
+
+/// Indices in `transport_edges` by pair and by route, in ascending order.
+#[derive(Debug, Clone, Default)]
+pub struct EdgeIndex {
+    /// `[dst_p]` -> routes that arrive there.
+    pub into: Vec<Vec<usize>>,
+    /// `[src_p]` -> routes that leave from there.
+    pub from: Vec<Vec<usize>>,
+    /// Row of `transport_routes` -> its route.
+    of_route: HashMap<usize, usize>,
+}
+
+impl EdgeIndex {
+    fn new(n: usize, edges: &[(usize, usize, i64, f64)], routes: &[EdgeRoute]) -> Self {
+        let mut index = Self { into: vec![Vec::new(); n], from: vec![Vec::new(); n], of_route: HashMap::new() };
+        for (e, (&(src, dst, _, _), route)) in edges.iter().zip(routes).enumerate() {
+            index.from[src].push(e);
+            index.into[dst].push(e);
+            index.of_route.entry(route.route).or_insert(e);
+        }
+        index
+    }
+
+    /// The route that row `route` of `transport_routes` became, if any.
+    pub fn of_route(&self, route: usize) -> Option<usize> {
+        self.of_route.get(&route).copied()
+    }
 }
 
 /// Assembled backend-agnostic LP model (`solver_lp_model._build_lp_model`).
@@ -47,21 +106,58 @@ pub struct LpModel {
     pub n: usize,
     pub t_len: usize,
     pub weeks: Vec<String>,
-    pub facts_lookup: HashMap<(String, String, String), FactRow>,
+    /// Facts row of pair `p` in week `t` at `p * t_len + t`, see [`LpModel::fact`].
+    pub facts: Vec<Option<FactRow>>,
     pub demand: Vec<Vec<f64>>,
     pub target_inv: Vec<Vec<f64>>,
     pub receipts: Option<Vec<Vec<f64>>>,
     pub calendar: CapacityCalendar,
+    /// `config.constraints.production_capacity`: when false, line and location capacity only show
+    /// in the reported utilization.
+    pub production_capacity_on: bool,
     pub backorder_pairs: HashSet<usize>,
+    /// Weekly limits other than production capacity.
+    pub limits: Limits,
+    /// Limits and targets that may be missed at a cost.
+    pub soft: SoftLimits,
+    /// Demand classes and the latest delivery of backorders.
+    pub demand_model: demand::DemandModel,
+    pub handling: Vec<logistics::Handling>,
+    pub vehicles: Vec<logistics::VehicleLane>,
+    /// Target shares of the sources (soft).
+    pub quotas: Vec<sourcing::QuotaGroup>,
+    pub cost_tiers: Vec<tiers::CostTiers>,
+    /// Items with a shelf life, by pair.
+    pub shelf_life: std::collections::BTreeMap<usize, shelf_life::ShelfLife>,
+    pub substitution: substitution::Substitution,
+    /// Quantities this run must not change.
+    pub freeze: freeze::Freeze,
+    /// Lead times that change over time.
+    pub lead_times: periods::LeadTimes,
+    /// `pair -> (good units per hour, factor on component quantities)` per completion week, for items
+    /// whose BOM rows have validity windows.
+    pub weekly_rates: HashMap<usize, Vec<(Option<f64>, f64)>>,
     /// `supplier_p -> Vec<(parent_p, effective_bom_qty, prod_lt)>`
     pub bom_consumers: HashMap<usize, Vec<(usize, f64, i64)>>,
+    /// Component quantity per production run, parallel to `bom_consumers` (MILP only; suppliers
+    /// without any are absent).
+    pub bom_fixed: HashMap<usize, Vec<f64>>,
+    /// Cost per purchase order.
+    pub fixed_order_cost: HashMap<usize, f64>,
+    pub discrete: discrete::DiscreteWeeks,
     /// Validity windows parallel to `bom_consumers`.
     pub bom_windows: BomWindows,
     /// `supplier_p -> Vec<(dst_p, trans_lt, mult)>`
     pub transport_consumers: HashMap<usize, Vec<(usize, i64, f64)>>,
     /// `Vec<(src_p, dst_p, trans_lt, cost)>` for Network Design formulation
     pub transport_edges: Vec<(usize, usize, i64, f64)>,
+    /// Route of each `transport_edges` entry (same order).
+    pub edge_routes: Vec<EdgeRoute>,
+    /// Where to find the routes of a pair in `transport_edges`.
+    pub edge_index: EdgeIndex,
     pub has_quota_split: bool,
+    /// Destinations whose arrivals are split over their routes by `quota_pct`.
+    pub quota_dsts: HashSet<usize>,
     pub supply_p_lt: HashMap<usize, i64>,
     pub supply_r_lt: HashMap<usize, i64>,
     /// `dst_p -> sum(mult * route_unit_cost)` over active inbound routes (openSCM `replen_cost_by_dst`).
@@ -89,6 +185,8 @@ pub struct LpModel {
     /// LP values at or below this are solver noise and read as 0 when building the integer plan
     /// ([`PLAN_ZERO_TOL`], or [`ZERO_TOL`] in `legacy_openscm_parity` mode).
     pub zero_tol: f64,
+    /// `legacy_openscm_parity` mode: openSCM's behaviour is reproduced as is.
+    pub legacy: bool,
     pub warnings: Vec<ModelWarning>,
 }
 
@@ -142,6 +240,14 @@ impl LpModel {
         }
     }
 
+    /// Some route into `dst` has a shipping lot or minimum.
+    pub fn has_route_lots(&self, dst: usize) -> bool {
+        self.edge_index.into[dst].iter().any(|&e| {
+            let lots = self.edge_routes[e].lots;
+            lots.0 > 0 || lots.1 > 1
+        })
+    }
+
     /// `(location, sku)` of pair `p`.
     pub fn key(&self, p: usize) -> (String, String) {
         let pair = &self.all_pairs[p];
@@ -150,39 +256,60 @@ impl LpModel {
 
     /// The facts row of pair `p` in week `t`, if any.
     pub fn fact(&self, p: usize, t: usize) -> Option<&FactRow> {
-        let pair = &self.all_pairs[p];
-        self.facts_lookup
-            .get(&(pair.location.clone(), pair.sku.clone(), self.weeks[t].clone()))
+        self.facts[p * self.t_len + t].as_ref()
     }
 
-    /// Procurement lead time of pair `p` in weeks (0 when not set).
-    pub fn procurement_lt(&self, p: usize) -> i64 {
-        self.lookups
-            .procurement_lt_map
-            .get(&self.key(p))
-            .copied()
-            .unwrap_or(0)
+    /// Production (or receipts) of the cell keep the quantity in `facts`.
+    pub fn is_protected(&self, p: usize, t: usize, replenishment: bool) -> bool {
+        let frozen = if replenishment { &self.freeze.receipts } else { &self.freeze.production };
+        frozen.contains(&(p, t)) || cell_protected(self.fact(p, t), t, replenishment)
     }
 
-    /// Order (release) week of a purchase that arrives in week `t`, if it lies inside the horizon.
-    pub fn order_week(&self, p: usize, t: usize) -> Option<usize> {
-        let te = t as i64 - self.procurement_lt(p);
-        (te >= 0).then_some(te as usize)
+    /// Quantity of the fixed order of `p` in week `te`.
+    pub fn firm_order(&self, p: usize, te: usize) -> f64 {
+        if let Some(&q) = self.freeze.orders.get(&(p, te)) {
+            return q as f64;
+        }
+        self.order_arrival(p, te).and_then(|t| self.firm_purchase.get(&(p, t))).copied().unwrap_or(0.0)
     }
 
-    /// `(moq, lot_size)` for production of pair `p` (default `(0, 1)`).
-    pub fn production_lots(&self, p: usize) -> (i64, i64) {
-        self.lookups.production_lot_map.get(&self.key(p)).copied().unwrap_or((0, 1))
+    /// Receipts of week `t` decided before the horizon: scheduled receipts and firm purchases
+    /// ordered earlier.
+    pub fn fixed_receipts(&self, p: usize, t: usize) -> f64 {
+        self.receipts.as_ref().map_or(0.0, |r| r[p][t]) + self.firm_purchase_rhs.get(&(p, t)).copied().unwrap_or(0.0)
     }
 
-    /// `(moq, lot_size)` for inbound shipping of pair `p` (default `(0, 1)`).
-    pub fn shipping_lots(&self, p: usize) -> (i64, i64) {
-        self.lookups.shipping_lot_map.get(&self.key(p)).copied().unwrap_or((0, 1))
+    /// `(moq, lot_size)` for production of pair `p` in week `t` (default `(0, 1)`).
+    pub fn production_lots(&self, p: usize, t: usize) -> (i64, i64) {
+        let lots = self.lookups.production_lot_map.get(&self.key(p)).copied().unwrap_or((0, 1));
+        discrete::lots_at(lots, t < self.discrete.setups, t < self.discrete.production_lots)
     }
 
-    /// `(moq, lot_size)` for procurement of pair `p` (default `(0, 1)`).
-    pub fn procurement_lots(&self, p: usize) -> (i64, i64) {
-        self.lookups.procurement_lot_map.get(&self.key(p)).copied().unwrap_or((0, 1))
+    /// `(moq, lot_size)` for inbound shipping of pair `p` arriving in week `t` (default `(0, 1)`): those of its
+    /// single-source route. Quota and dynamic destinations ship per route, see
+    /// [`LpModel::route_lots`]. In `legacy_openscm_parity` mode the last route with a lot wins.
+    pub fn shipping_lots(&self, p: usize, t: usize) -> (i64, i64) {
+        let lots = self.lookups.shipping_lot_map.get(&self.key(p)).copied().unwrap_or((0, 1));
+        let discrete = t < self.discrete.shipping;
+        discrete::lots_at(lots, discrete, discrete)
+    }
+
+    /// `(moq, lot_size)` of route `e` (index in `transport_edges`) for arrivals in week `t`.
+    pub fn route_lots(&self, e: usize, t: usize) -> (i64, i64) {
+        let discrete = t < self.discrete.shipping;
+        discrete::lots_at(self.edge_routes[e].lots, discrete, discrete)
+    }
+
+    /// `(moq, lot_size)` for orders of pair `p` in week `te` (default `(0, 1)`).
+    pub fn procurement_lots(&self, p: usize, te: usize) -> (i64, i64) {
+        let lots = self.lookups.procurement_lot_map.get(&self.key(p)).copied().unwrap_or((0, 1));
+        let discrete = te < self.discrete.procurement;
+        discrete::lots_at(lots, discrete, discrete)
+    }
+
+    /// Cost of one production run of pair `p` (0 when not set).
+    pub fn setup_cost(&self, p: usize) -> f64 {
+        self.lookups.setup_cost_map.get(&self.key(p)).copied().unwrap_or(0.0).max(0.0)
     }
 
     /// Line quantity capacity in week `t`: weekly override, else the static line capacity, else 0.
@@ -215,14 +342,6 @@ impl LpModel {
             .unwrap_or(0.0)
     }
 
-    /// Hours one good unit of pair `p` takes on its line (`1 / (rate * yield)`), if it has a rate.
-    pub fn hours_per_unit(&self, p: usize) -> Option<f64> {
-        self.lookups
-            .sku_production_rate
-            .get(&self.key(p))
-            .map(|r| 1.0 / (r.rate_per_hour * r.yield_rate))
-    }
-
     /// A line runs in hours mode when it has hours and every pair on it has a production rate.
     pub fn line_is_time_based(&self, loc: &str, line: &str, pairs: &[usize]) -> bool {
         let hours = self
@@ -243,10 +362,28 @@ impl LpModel {
         let mut out = Vec::new();
         if let Some(edges) = self.bom_consumers.get(&p) {
             for (k, &(parent_p, qty, prod_lt)) in edges.iter().enumerate() {
-                for tp in drawn_weeks(t, prod_lt, self.t_len) {
-                    if self.bom_windows.active(p, k, tp, prod_lt) {
-                        out.push((parent_p, tp, qty));
+                for tp in self.completions_drawn(parent_p, prod_lt, t) {
+                    if self.bom_windows.active(p, k, tp, tp as i64 - self.production_start(parent_p, tp)) {
+                        out.push((parent_p, tp, qty * self.yield_factor(parent_p, tp)));
                     }
+                }
+            }
+        }
+        out
+    }
+
+    /// Fixed BOM draws on supplier `p` in week `t`: `(parent, parent completion week, quantity if the
+    /// parent is produced)`.
+    pub fn bom_fixed_draws(&self, p: usize, t: usize) -> Vec<(usize, usize, f64)> {
+        let mut out = Vec::new();
+        let (Some(fixed), Some(edges)) = (self.bom_fixed.get(&p), self.bom_consumers.get(&p)) else {
+            return out;
+        };
+        for (k, (&qty, &(parent_p, _, prod_lt))) in fixed.iter().zip(edges).enumerate() {
+            for tp in self.completions_drawn(parent_p, prod_lt, t) {
+                let lt = tp as i64 - self.production_start(parent_p, tp);
+                if qty > 0.0 && tp < self.discrete.setups && self.bom_windows.active(p, k, tp, lt) {
+                    out.push((parent_p, tp, qty));
                 }
             }
         }
@@ -258,7 +395,7 @@ impl LpModel {
         let mut out = Vec::new();
         if let Some(edges) = self.transport_consumers.get(&p) {
             for &(dst_p, trans_lt, mult) in edges {
-                for td in drawn_weeks(t, trans_lt, self.t_len) {
+                for td in self.arrivals_shipped(p, dst_p, trans_lt, t) {
                     out.push((dst_p, td, mult));
                 }
             }

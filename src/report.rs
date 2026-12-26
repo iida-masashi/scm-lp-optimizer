@@ -63,8 +63,7 @@ pub fn firm_shortfall_warnings(model: &LpModel, x: &[f64]) -> Vec<ModelWarning> 
         push(p, t, "replenishment", firm, x[var_idx(p, t, SLOT_R, t_len)]);
     }
     for (p, te) in sorted(&model.protected_e) {
-        let e_lt = model.procurement_lt(p) as usize;
-        let firm = model.firm_purchase.get(&(p, te + e_lt)).copied().unwrap_or(0.0);
+        let firm = model.firm_order(p, te);
         push(p, te, "procurement", firm, x[var_idx(p, te, SLOT_E, t_len)]);
     }
     out

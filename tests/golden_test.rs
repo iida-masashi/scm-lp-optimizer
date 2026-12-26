@@ -66,6 +66,7 @@ fn test_two_echelon_bom_and_transport_lp() {
             line_id: "LINE-FG".to_string(),
             max_capacity: 200.0,
             available_hours_per_week: Some(120.0),
+            ..Default::default()
         }],
         bom: vec![BomRow {
             target_location: "PLANT-A".to_string(),
@@ -78,6 +79,7 @@ fn test_two_echelon_bom_and_transport_lp() {
             scrap_rate: Some(0.0),
             valid_from: None,
             valid_to: None,
+            ..Default::default()
         }],
         init_inventory: vec![InitInventoryRow {
             location: "DC-EAST".to_string(),
@@ -92,6 +94,7 @@ fn test_two_echelon_bom_and_transport_lp() {
             transport_cost_per_unit: Some(0.5),
             min_shipping_qty: Some(10),
             shipping_lot_size: Some(10),
+            max_shipping_qty: None,
             quota_pct: None,
         }],
         item_locations: vec![
@@ -128,6 +131,7 @@ fn test_two_echelon_bom_and_transport_lp() {
                 max_storage_capacity: Some(2000.0),
                 allocation_priority: None,
             storage_capacity_uom: None,
+                ..Default::default()
             },
             LocationRow {
                 location: "DC-EAST".to_string(),
@@ -136,6 +140,7 @@ fn test_two_echelon_bom_and_transport_lp() {
                 max_storage_capacity: Some(1000.0),
                 allocation_priority: None,
             storage_capacity_uom: None,
+                ..Default::default()
             },
         ],
         scheduled_receipts: vec![ScheduledReceiptRow {
@@ -151,6 +156,7 @@ fn test_two_echelon_bom_and_transport_lp() {
         line_eligibility: Vec::new(),
         uom_factors: Vec::new(),
         init_lots: Vec::new(),
+        ..Default::default()
     };
 
     let resp = run_optimization(&req).expect("Optimization should succeed");
@@ -198,6 +204,7 @@ fn test_capacity_bottleneck_shadow_price() {
             line_id: "L1".to_string(),
             max_capacity: 100.0,
             available_hours_per_week: Some(100.0),
+            ..Default::default()
         }],
         bom: vec![BomRow {
             target_location: "PLANT-A".to_string(),
@@ -210,6 +217,7 @@ fn test_capacity_bottleneck_shadow_price() {
             scrap_rate: Some(0.0),
             valid_from: None,
             valid_to: None,
+            ..Default::default()
         }],
         init_inventory: Vec::new(),
         transport_routes: Vec::new(),
@@ -233,6 +241,7 @@ fn test_capacity_bottleneck_shadow_price() {
         line_eligibility: Vec::new(),
         uom_factors: Vec::new(),
         init_lots: Vec::new(),
+        ..Default::default()
     };
 
     let resp = run_optimization(&req).expect("Optimization should succeed");
@@ -309,6 +318,7 @@ fn test_analytics_root_causes_and_natural_language_qa() {
             line_id: "LINE-FG".to_string(),
             max_capacity: 150.0,
             available_hours_per_week: Some(75.0),
+            ..Default::default()
         }],
         bom: vec![BomRow {
             target_location: "PLANT-A".to_string(),
@@ -321,6 +331,7 @@ fn test_analytics_root_causes_and_natural_language_qa() {
             scrap_rate: Some(0.0),
             valid_from: None,
             valid_to: None,
+            ..Default::default()
         }],
         init_inventory: vec![InitInventoryRow {
             location: "DC-EAST".to_string(),
@@ -335,6 +346,7 @@ fn test_analytics_root_causes_and_natural_language_qa() {
             transport_cost_per_unit: Some(0.5),
             min_shipping_qty: Some(10),
             shipping_lot_size: Some(10),
+            max_shipping_qty: None,
             quota_pct: None,
         }],
         item_locations: vec![
@@ -372,6 +384,7 @@ fn test_analytics_root_causes_and_natural_language_qa() {
         line_eligibility: Vec::new(),
         uom_factors: Vec::new(),
         init_lots: Vec::new(),
+        ..Default::default()
     };
 
     let resp = run_optimization(&req).expect("Optimization should succeed");

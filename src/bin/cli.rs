@@ -3,14 +3,17 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::process;
 
-use scm_lp_optimizer::run_optimization;
+use scm_lp_optimizer::run::{LogLevel, RunControl, RunLog};
+use scm_lp_optimizer::{available_solvers, run_optimization_with, VERSION};
 use scm_lp_optimizer::schema::OptimizeRequestPayload;
 
 fn print_usage(prog: &str) {
     eprintln!("Usage: {} [--input <input.json>] [--output <output.json>] [--objective cost|profit]", prog);
     eprintln!("  --objective overrides config.profit_maximization (cost: minimize cost, profit: maximize profit).");
+    eprintln!("  --version prints the version and the solvers of this build.");
     eprintln!("  If --input is omitted or '-', reads JSON from stdin.");
     eprintln!("  If --output is omitted or '-', writes JSON to stdout.");
+    eprintln!("  SCM_LP_LOG=error|warn|info|debug logs each run to stderr, or to the file in SCM_LP_LOG_FILE.");
 }
 
 fn main() {
@@ -50,6 +53,10 @@ fn main() {
                     }
                 };
                 i += 2;
+            }
+            "-V" | "--version" => {
+                println!("scm-lp-cli {VERSION} (solvers: {})", available_solvers().join(", "));
+                return;
             }
             "-h" | "--help" => {
                 print_usage(&args[0]);
@@ -96,7 +103,13 @@ fn main() {
         req.config.profit_maximization = profit;
     }
 
-    let resp = match run_optimization(&req) {
+    // Off unless asked for: programs that call this one may read its stderr.
+    let log = RunLog::from_env("cli", LogLevel::Off);
+    let control = RunControl::default();
+    log.started(&control, &req);
+    let result = run_optimization_with(&req, &control);
+    log.finished(&control, &req, &result);
+    let resp = match result {
         Ok(res) => res,
         Err(e) => {
             let err_resp = serde_json::json!({

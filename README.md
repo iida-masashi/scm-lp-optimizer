@@ -14,7 +14,7 @@
 3. [システムアーキテクチャと処理パイプライン (Architecture & Pipeline)](#3-システムアーキテクチャと処理パイプライン-architecture--pipeline)
 4. [対象とするサプライチェーンネットワーク (Supply Chain Network Model)](#4-対象とするサプライチェーンネットワーク-supply-chain-network-model)
 5. [数理最適化モデルの概要 (Mathematical Formulation Summary)](#5-数理最適化モデルの概要-mathematical-formulation-summary)
-6. [実務制約を満たす4段階ポスト処理 (Post-Processing Pipeline)](#6-実務制約を満たす4段階ポスト処理-post-processing-pipeline)
+6. [実務制約を満たす5段階ポスト処理 (Post-Processing Pipeline)](#6-実務制約を満たす5段階ポスト処理-post-processing-pipeline)
 7. [入出力データ仕様サマリ (Input / Output Schema)](#7-入出力データ仕様サマリ-input--output-schema)
 8. [サンプルデータによる動作ウォークスルー (End-to-End Walkthrough)](#8-サンプルデータによる動作ウォークスルー-end-to-end-walkthrough)
 9. [クイックスタート・実行方法 (Quick Start & Usage)](#9-クイックスタート実行方法-quick-start--usage)
@@ -48,9 +48,9 @@
 
 | 観点 | 従来の課題（Excel 手作業 / 無制約 MRP / Python+外部ソルバー） | `scm-lp-optimizer` 導入による想定効果 |
 | :--- | :--- | :--- |
-| **計画立案リードタイムと試行回数** | 週次計画の調整・山崩しに数時間〜数日を要し、1サイクルで1〜2パターンの検証が限界。 | 中規模ネットワークで **1ミリ秒〜数十ミリ秒** で求解完了。対話的なUI上でのリアルタイム再計算や、数百パターンのパラメトリックな一括 What-If シミュレーションが可能。 |
+| **計画立案リードタイムと試行回数** | 週次計画の調整・山崩しに数時間〜数日を要し、1サイクルで1〜2パターンの検証が限界。 | 70品目拠点×13週の規模なら **数十ミリ秒** で求解完了（規模別の時間は [計測結果](docs/performance.md)）。対話的なUI上でのリアルタイム再計算や、数百パターンのパラメトリックな一括 What-If シミュレーションが可能。 |
 | **欠品削減と在庫適正化の両立** | 欠品を防ぐために一律に過大な安全在庫を持つか、逆に能力不足を見落として直前で欠品が発生。 | 需要伝播に基づく動的安全性在庫ターゲットと多段階リードタイムを厳密に同期。高収益品目への優先能力割当により、**欠品（機会損失）の最小化と過剰在庫の抑制**を同時に達成。 |
-| **現場実行可能性（ロット・能力整合）** | LP の連続解（小数）をそのまま現場に出せず、丸めると設備能力超過や上流部品不足が発生。 | 4段階ポスト処理（MOQ/刻みロット丸め ➔ 利益順の能力クリップ ➔ 上流供給連動クリップ ➔ 過剰在庫クリップ）により、**そのまま発注・製造指示に使える整数ロット計画**を出力。 |
+| **現場実行可能性（ロット・能力整合）** | LP の連続解（小数）をそのまま現場に出せず、丸めると設備能力超過や上流部品不足が発生。 | 5段階ポスト処理（MOQ/刻みロット丸め ➔ 利益順の能力クリップ ➔ 上流供給連動クリップ ➔ 過剰在庫クリップ ➔ 週別の上限）により、**そのまま発注・製造指示に使える整数ロット計画**を出力。 |
 | **ボトルネック可視化と意思決定の迅速化** | どこが真のボトルネックか担当者の経験と勘に依存し、残業・外注判断の投資対効果が不明確。 | 内点法の双対解（Shadow Price）を自動抽出し、**設備・倉庫・週ごとの「能力1単位あたりの限界価値」を数値化**。客観的根拠に基づく迅速な能力増強判断を実現。 |
 | **既存 SCP / ERP 資産の拡張性とコスト最適化** | Kinaxis / SAP / Anaplan 等で高度な数理最適化（Optimizer）を有効化・追加契約するとライセンスやバッチ処理負荷が増大しやすい。 | 標準の JSON REST API (`POST /optimize`) と変更差分出力 (`edits`) により、**既存の SCP / ERP の画面・データモデル資産を活かしたまま、低コスト・ミリ秒単位で外部 LP 最適化機能をアドオン可能**。 |
 | **システム運用・インフラ保守性** | Python 環境での CBC / GLPK / HiGHS 等のネイティブ依存エラー、プロセス起動の遅さ、コンテナ肥大化。 | **既定は Pure Rust (`clarabel`) の軽量バイナリ**。HiGHS を使う MILP / 単体法 LP は `highs` feature（既定で有効）でビルドし、`--no-default-features` なら C/C++ 依存ゼロの単一バイナリになります。 |
@@ -63,20 +63,25 @@
 
 ### 主な特徴
 
+* **計画条件の切り替え**: コスト種別ごとの重み（`cost_weights`）、制約ごとの有効・無効（`constraints`）、保管コストの計算基準（`holding_cost_basis`）を、マスタを変えずに `config` で指定できます（[データ辞書 2章](docs/data_dictionary.md#2-ソルバー設定-config-solverconfig)）。
+* **需要の優先順位と納期**: 需要を区分（受注・予測、顧客グループなど）に分け、優先順位かペナルティの倍率で差をつけられます。品目別の最大遅延と、前回計画からの変動幅も指定できます。
+* **供給元と物流**: 供給元の費用による選択（`dynamic_sourcing`）、生産・輸送・調達の期間別の目標配分、荷役の能力と費用、輸送手段の固定費と台数を扱います。
+* **期間と数量で変わる条件**: リードタイム、生産レート、歩留まりは期間別に、単価は数量の区間別（残業、数量割引など）に指定できます。
 * **3つのソルバーバックエンド（`config.solver`）**:
   * `"lp"`（既定）: Pure Rust の主双対内点法 [`clarabel`](https://crates.io/crates/clarabel)。C/C++ 依存なし・高速・双対値（Shadow Price）あり。解は内点のため小数を含み、ロット丸めで openSCM と数ユニットずれることがあります。
-  * `"highs"`: HiGHS 単体法による LP。**openSCM と同じソルバー**で頂点解が得られ、`tests/parity/` の7シナリオで openSCM の計画と全セル一致します。双対値あり。
-  * `"milp"`: HiGHS による MILP。ロット整数 `Z`・最小バッチ/セットアップ binary `Y`（`setup_cost` / `setup_time_hours`）を厳密に扱います。`milp_time_limit_secs`（既定 60）で打ち切り、その時点の最良解を返します（応答の `status` は `"optimal"` のままです）。解が1つも見つかっていなければエラーになります。双対値は無く、`bottlenecks` は満杯の行を限界値 1.0 で返します。
+  * `"highs"`: HiGHS 単体法による LP。**openSCM と同じソルバー**で頂点解が得られ、`tests/parity/` の7シナリオで openSCM の計画と全セル一致します。双対値あり。`milp_time_limit_secs` は `highs` にも効きます。
+  * `"milp"`: HiGHS による MILP。ロット整数 `Z`・最小バッチ/セットアップ binary `Y`（`setup_cost` / `setup_time_hours`、固定の材料消費 `fixed_quantity`、発注の固定費 `fixed_procurement_cost`）、輸送手段の台数、数量割引を厳密に扱います。整数で解く週は `discrete_weeks` で項目別に限定できます。`milp_time_limit_secs`（既定 60）で打ち切り、その時点の最良解を返します（応答の `status` は `"optimal"` のままで、打ち切りは `run_stats.time_limit_reached` で分かります）。実行可能解が1つも見つかっていなければエラーになります（`highs` も同じ）。双対値は無く、`bottlenecks` は満杯の行を限界値 1.0 で返します。
   * `highs` / `milp` には CMake・C++ コンパイラ・libclang が必要です（`highs` feature、既定で有効）。不要な環境では `cargo build --release --no-default-features` で Clarabel のみのビルドにできます。
-* **圧倒的な計算速度（サブミリ秒〜数十ミリ秒）**:
-  * 疎行列（CSC: Compressed Sparse Column）を Rust のメモリ上で直接構築し、プロセス起動や Python オブジェクト生成のオーバーヘッドなしに求解します。中規模ネットワークであれば **1ミリ秒未満〜数ミリ秒** で最適解に到達します。
+* **計算速度**:
+  * 疎行列（CSC: Compressed Sparse Column）を Rust のメモリ上で直接構築し、プロセス起動や Python オブジェクト生成のオーバーヘッドなしに求解します。ノートPCでの求解時間は、70品目拠点×13週で約30ミリ秒、675品目拠点×26週で約3秒、2,700品目拠点×26週で約21秒です（`lp`。[計測結果](docs/performance.md)）。
 * **実行インターフェースと組み込み Web コンソールを標準同梱**:
   1. **スタンドアロン CLI (`scm-lp-cli`)**: ファイルまたは標準入力（`stdin`）から JSON を受け取り、最適化結果をファイルまたは標準出力（`stdout`）へ返却します。バッチ処理やデータパイプラインへの組み込みに最適です。
-  2. **ステートレス HTTP REST API サーバー & 組み込み Web コンソール (`scm-lp-server`)**: Google Cloud Run 等のコンテナ環境向けに設計された Web API サーバー（`GET /health`, `POST /optimize`, `POST /ask`）に加え、単一バイナリ内にビジネス向けモノトーン基調の **4画面 Web コンソール（`GET /`）** を同梱しています：
+  2. **ステートレス HTTP REST API サーバー & 組み込み Web コンソール (`scm-lp-server`)**: Google Cloud Run 等のコンテナ環境向けに設計された Web API サーバー（`GET /health`, `POST /optimize`, `POST /ask`, `GET /runs`, `DELETE /runs/{id}`）に加え、単一バイナリ内にビジネス向けモノトーン基調の **4画面 Web コンソール（`GET /`）** を同梱しています：
      * **画面1：全体ダッシュボード**: 工場ライン別・週別の稼働率推移と上限到達ボトルネック（Shadow Price）、拠点間輸送フロー、サプライヤー発注量、拠点別欠品サマリを一画面で可視化。
      * **画面2：SKUレベル PSI 明細ビュー**: 拠点×品目フィルタ・差分ハイライト付きの週次 PSI マトリクス（初期在庫・需要・入荷・生産・消費・出荷・期末在庫・安全在庫・欠品・発注・変更前初期値との差分）。
      * **画面3：AI 要因診断・自然言語 Q&A コンソール**: 「なぜ欠品が発生するのか？」「どこがボトルネックか？」などの自然言語質問に対し、輸送リードタイム・BOM・ライン稼働率・潜在価格の因果トレース（Deterministic Root-Cause Trace）または Gemini API 連携による根拠数値付きの診断レポートを即座に回答。
      * **画面4：データ入力**: マスタ・トランザクションの表形式編集と CSV / JSON 入出力。
+* **実行の記録と取り消し**: 計算ごとに、段階別の時間・モデルの大きさ・制限時間による打ち切りの有無を応答（`run_stats`）とログに残します。計算中の一覧と取り消しは API から、取り消しは画面からもできます。
 * **双対変数（Shadow Price / 潜在価格）によるボトルネック自動診断**:
   * 内点法の双対解（Dual Variables）から、製造ライン能力・倉庫保管能力・輸送ルート上限などの制約のうち「どの拠点の・どの設備の・どの週の能力が計画全体のボトルネックになっているか」および「その能力を1単位増強すると全体コスト（または利益）がいくら改善するか（限界価値: `marginal_value`）」を自動抽出します（金額として読めるのは、単価と原価のマスタを埋めた利益最大化モードだけです）。
 * **LP連続緩和と実務ロット・能力制約の両立**:
@@ -97,8 +102,8 @@ flowchart LR
     A["<div style='color:#ffffff;'><b>入力データ (JSON / CSV)</b><br/>・マスタ (拠点/品目/BOM/輸送/設備)<br/>・初期在庫 / 確定入荷予定<br/>・週次販売需要 (facts)</div>"]:::io
     B["<div style='color:#ffffff;'><b>1. 前処理・グラフ構築 (graph.rs)</b><br/>・週次カレンダー検証 (7日等間隔)<br/>・BOM/輸送網のトポロジカルソート<br/>・下流需要のリードタイム考慮伝播<br/>・動的安全性在庫ターゲット算出</div>"]:::step
     C["<div style='color:#ffffff;'><b>2. LPモデル構築 (lp_model/)</b><br/>・決定変数 (P, R, TR, I, U, E, SS, D)<br/>・目的関数 (コスト最小化 / 利益最大化)<br/>・等式制約 (在庫収支・輸送合計)<br/>・不等式制約 (設備/保管/調達能力)</div>"]:::step
-    D["<div style='color:#ffffff;'><b>3. ソルバー (solver_clarabel.rs / milp.rs、lib.rs の SolverBackend で切替)</b><br/>・CSC疎行列への直接コンパイル<br/>・Clarabel 主双対内点法による求解<br/>・主解 (最適フロー) の抽出<br/>・双対解 (Shadow Price) の抽出</div>"]:::solver
-    E["<div style='color:#ffffff;'><b>4. ポスト処理 (postprocess/)</b><br/>・Step 1: MOQ / ロットサイズ丸め<br/>・Step 2: 利益順のライン能力クリップ<br/>・Step 3: 上流供給連動クリップ (PMU-9b)<br/>・Step 4: 過剰在庫クリップ (L-10)</div>"]:::step
+    D["<div style='color:#ffffff;'><b>3. ソルバー (solver_clarabel.rs / solver_highs.rs / milp.rs、lib.rs の SolverBackend で切替)</b><br/>・CSC疎行列への直接コンパイル<br/>・Clarabel 主双対内点法による求解<br/>・主解 (最適フロー) の抽出<br/>・双対解 (Shadow Price) の抽出</div>"]:::solver
+    E["<div style='color:#ffffff;'><b>4. ポスト処理 (postprocess/)</b><br/>・Step 1: MOQ / ロットサイズ丸め<br/>・Step 2: 利益順のライン能力クリップ<br/>・Step 3: 上流供給連動クリップ (PMU-9b)<br/>・Step 4: 過剰在庫クリップ (L-10)<br/>・Step 5: 週別の上限への収め直し</div>"]:::step
     F["<div style='color:#ffffff;'><b>出力データ (JSON)</b><br/>・更新後計画 (facts)<br/>・初期計画からの変更差分 (edits)<br/>・ボトルネック潜在価格 (bottlenecks)</div>"]:::io
 
     A --> B
@@ -206,6 +211,7 @@ CLI の `--objective` は入力 JSON の `config.profit_maximization` より優�
 | 保管費 `holding_cost_rate` または `holding_cost` | `locations` | 推奨 | **必須**（どちらか） | `config.holding_cost` |
 | 引当優先度 `allocation_priority` | `locations` | 任意 | － | 割増なし |
 | セットアップ費 `setup_cost`（MILP） | `item_locations` | 任意 | 任意 | 0 |
+| 品目別の欠品ペナルティ `shortage_penalty` | `item_locations` | 任意（`price` より優先） | － | `price` と共通の `shortage_penalty` の大きい方 |
 | 欠品ペナルティ `shortage_penalty` | `config` | 使う | 単価がない場合だけ | 1000 |
 | 安全在庫割れ `ss_violation_penalty` | `config` | 使う | 使う（金額ではない。利益より小さく抑える） | 100 |
 | 繰越ペナルティ `backlog_penalty_per_week` | `config` | 使う | 使う（金額ではない） | 50 |
@@ -224,7 +230,7 @@ CLI の `--objective` は入力 JSON の `config.profit_maximization` より優�
 | `terminal_value_capped` | 期末在庫評価額を上限に丸めた |
 
 **現時点の制限**:
-* 応答に売上・費用・利益の金額は出力しません。
+* 応答の `cost_summary` は費用とペナルティの内訳だけで、売上と利益の金額は出力しません。
 * 安全在庫割れ・繰越・計画安定化などのペナルティは、利益最大化でも目的関数に残ります。
 * ロット丸め後の能力クリップの優先順位は、週別単価ではなく `price` を使います。
 * バックオーダー品目の週別単価は、最終週の未解消分にだけ反映します。
@@ -237,26 +243,44 @@ CLI の `--objective` は入力 JSON の `config.profit_maximization` より優�
 2. **輸送ルート整合性と配分比率（Quota）制約**:
    * 下流拠点への輸送補充 $R_{l,s,t}$ は、各上流拠点からの到着輸送量 $\sum_r TR_{r,t}$ と一致します。
    * 複数の輸送ルートに `quota_pct`（配分比率）が設定されている場合、指定された比率に従って調達先を按分します。
+   * `sourcing_quotas` では、生産・輸送・調達の配分を期間別の目標として指定します。累計が目標からずれた量にペナルティが付き、需要を満たすためなら配分を崩します。
 3. **製造ライン能力制約（時間ベース / 数量ベース両対応）**:
    * 製造ライン $(l, \text{line})$（`line_id`）に週間稼働可能時間 `available_hours_per_week` ($H^{\text{avail}}_{l,\text{line},t}$) と BOM の時間あたり生産レート `rate_per_hour` ($r_s$) が設定されている場合は **時間ベース能力制約**（$\sum_s \frac{P_{l,s,t}}{r_s \cdot \eta_s} \le H^{\text{avail}}_{l,\text{line},t}$）を適用し、未設定の場合は **数量ベース能力制約**（$\sum_s P_{l,s,t} \le C^{\max}_{l,\text{line},t}$、`max_capacity`）を適用します。
    * 週別のカレンダー能力変更（定期修繕や休日稼働など）は `capacity_overrides` で週単位に上書き可能です。
 4. **倉庫保管能力制約 (`max_storage_capacity`) & 週間調達能力制約 (`weekly_procurement_capacity`)**:
    * 拠点全体の期末在庫合計 $\sum_s I_{l,s,t} \le C^{\text{stor}}_l$（`max_storage_capacity`）、およびサプライヤーからの週間発注上限を遵守します。
-5. **確定期間フェンス（Frozen Fence）**:
+5. **週別の上限と休業**:
+   * 生産・発注・輸送・在庫・総入庫の上限（`quantity_limits`）、区間ごとの輸送能力（`transport_capacities`、複数品目の合計、単位換算あり）、最大ロット（`max_production_qty`、`max_shipping_qty`）、出荷・入荷・輸送の休業週（`calendar_closures`）を、ロット丸めの後も守ります。
+   * **費用を払って超えられる制約**: 残業などの能力拡張（`lines.overtime_cost`、`max_overtime`）、保管能力の超過（`locations.storage_overflow_cost`）、ラインの最低稼働（`min_usage`）、品目別の最大在庫（`max_inventory_qty`）を指定できます。使った量は `capacity_deviations` と `excess_inventory_qty`、費用は `cost_summary` に出ます。
+6. **需要の区分・遅延・変動幅**:
+   * `demand_priority: "cost"`（既定）では区分ごとのペナルティの倍率で比べ、`"strict"` では優先順位の高い区分の欠品を先に最小にします。
+   * 受注残の品目は `max_delay_weeks` を過ぎると納入をあきらめ、`lost_qty` に出します。
+   * `plan_change_limits` で、前回計画からの増減の幅を制限します。
+7. **荷役と輸送手段**:
+   * `handling_capacities` は、拠点の入庫と出庫の合計を週別に制限します。`transport_vehicles` は、区間の車種ごとに積載量・固定費・最大台数を指定します。
+   * 入庫・出庫の処理日数（`goods_receipt_days`、`goods_issue_days`）は、週に切り上げてリードタイムに加えます。
+8. **有効期限と後継品**:
+   * `item_locations.shelf_life_weeks` を過ぎた在庫は、廃棄するか、ペナルティを払って使い続けます（`config.expired_stock`）。
+   * `substitutions` で、旧品から後継品への切り替えを指定します。旧品の残在庫を使い切ってから、後継品で需要を満たします。
+9. **部分計画とデプロイメント**:
+   * `planning_scope` で、計画する拠点・品目・週を絞ります。範囲の外の計画は変わりません。
+   * `config.plan_mode: "deployment"` では、生産と調達を固定し、輸送だけを計画します。不足時の分け方は `deployment_rule` で選びます。
+10. **確定期間フェンス（Frozen Fence）**:
    * `production_fence_weeks` や `replenishment_fence_weeks` で指定された直近の数週間については、計画値を既存の入力値に固定し、直近の現場確定計画が勝手に変更されるのを防ぎます。
 
 ---
 
-## 6. 実務制約を満たす4段階ポスト処理 (Post-Processing Pipeline)
+## 6. 実務制約を満たす5段階ポスト処理 (Post-Processing Pipeline)
 
-連続解をロット単位の計画にするため、[`src/postprocess/`](src/postprocess/mod.rs) で次の4段階を順に実行します（`solver = "milp"` では丸めは実質的に何も変えません）。確定セルはどの段階でも確定数量のままです。
+連続解をロット単位の計画にするため、[`src/postprocess/`](src/postprocess/mod.rs) で次の5段階を順に実行します（`solver = "milp"` では丸めは実質的に何も変えません）。確定セルはどの段階でも確定数量のままです。
 
 | ステップ | 処理 | 内容 |
 | :--- | :--- | :--- |
-| 1 | ロット丸め（`rounding.rs`） | 生産・輸送・調達を、最小数量（`min_*_qty`）と刻みロット（`*_lot_size`）に合わせて切り上げます。 |
+| 1 | ロット丸め（`rounding.rs`） | 生産・輸送・調達を、最小数量（`min_*_qty`）と刻みロット（`*_lot_size`）に合わせて切り上げます。輸送ロットは経路ごとの値を使います。切り上げた発注が週間調達能力を超える場合は、能力に収まるロット数まで減らします。 |
 | 2 | 能力クリップ（`capacity_clip.rs`） | 切り上げで能力を超えた場合、単位利益（`price - cost`。利益最大化では `price - variable_selling_cost - cost`）の高い品目から能力を割り当てます。 |
 | 3 | 供給連動クリップ (PMU-9b、`transport_clip.rs`) | 上流が出荷できる量を超える下流の補充を削り、不足が残れば上流を消費する親の生産を削ります。 |
 | 4 | 過剰在庫クリップ (L-10、`excess_clip.rs`) | 期末在庫が安全在庫目標 × `excess_inventory_buffer_ratio`（既定 1.2）を超える場合、欠品しない範囲で生産を減らします。 |
+| 5 | 週別の上限（`limit_clip.rs`） | 丸めで上限を超えた数量をロット単位で減らし、供給との整合を取り直します。上限の指定があるときだけ実行します。 |
 
 ---
 
@@ -281,6 +305,16 @@ CLI の `--objective` は入力 JSON の `config.profit_maximization` より優�
 | `init_inventory` | 任意 | 計画開始時点（Week 0 期首）の拠点×品目別初期在庫量 (`qty`)。 |
 | `scheduled_receipts` | 任意 | すでに発注・出荷済みで、特定の週 (`due_week`) に到着予定の確定入荷レコード (`qty`)。 |
 | `capacity_overrides` | 任意 | 特定の拠点・ライン・週における製造能力上限の一時変更（カレンダー例外）。 |
+| `quantity_limits` | 任意 | 生産・発注・輸送・在庫・総入庫の週別の上限（在庫と総入庫は下限も）。 |
+| `transport_capacities` | 任意 | 出荷元と着地の区間ごとの週間輸送能力。 |
+| `calendar_closures` | 任意 | 出荷・入荷・輸送を休む週。 |
+| `demand_classes` / `demand_details` | 任意 | 需要の区分（受注・予測、顧客グループなど）と内訳。区分ごとに優先順位か欠品ペナルティの倍率を変えます。 |
+| `plan_change_limits` | 任意 | 前回計画からの変動幅の上限。 |
+| `handling_capacities` / `transport_vehicles` | 任意 | 拠点の荷役能力 / 輸送手段の積載量と1台あたりの固定費。 |
+| `sourcing_quotas` | 任意 | 生産・輸送・調達の目標配分（期間別、ペナルティ付き）。 |
+| `lead_time_periods` / `cost_tiers` | 任意 | 期間別のリードタイム / 数量別の単価。 |
+| `substitutions` | 任意 | 旧品から後継品への切り替え。 |
+| `planning_scope` | 任意 | 計画する拠点・品目・週の範囲。範囲の外は `facts` の数量のまま。 |
 | `backorder_skus` | 任意 | 未充足を翌週へ繰り越す（バックオーダー扱いの）品目コードの一覧。 |
 
 ### 7.2 レスポンス JSON (`OptimizeResponsePayload`) の構成要素
@@ -293,6 +327,10 @@ CLI の `--objective` は入力 JSON の `config.profit_maximization` より優�
 | `edits` | `Array` | 入力時の `facts` から値が変化したセルのみを抽出した差分リスト。呼び出し側システム（DBやUI）での差分更新（Delta Update）に利用できます。 |
 | `warnings` | `Array` | モデル警告（`code` / `location` / `sku` / `week` / `message`）。`code` の一覧は [データ辞書](docs/data_dictionary.md#4-出力ルート構造-optimizeresponsepayload) を参照。 |
 | `alt_line_usage` | `Array` | 代替ラインへの割当内訳（計画列には保存されない）。 |
+| `cost_summary` | `Object` | 総コストと種別ごとの内訳。ソルバーの解（`solver_solution`）と最終計画（`final_plan`）の両方。項目は [データ辞書](docs/data_dictionary.md#41-総コストと内訳-cost_summary) を参照。 |
+| `capacity_deviations` | `Array` | 能力の拡張（残業など）、保管能力の超過、最低稼働の未達。ライン・拠点と週ごとの量と費用。 |
+| `demand_fulfillment` / `handling_loads` / `vehicle_usage` / `sourcing_shares` / `substitution_flows` | `Array` | 需要区分別の充足、荷役量、輸送手段の台数、供給元ごとの割合、品目の代替。 |
+| `run_stats` | `Object` | 実行の番号、モデルの大きさ、段階別の時間、制限時間による打ち切りの有無、MILP の最良値との差、メモリの最大値。 |
 | `line_utilizations` / `transport_flows` / `sku_psi_details` / `root_causes` | `Array` | ライン稼働率、輸送フロー、拠点×品目×週の PSI 明細、欠品の原因診断。 |
 | `bottlenecks` | `Array` | 能力上限に達して計画を制約している設備・倉庫・週のリスト。`description`（制約の名称）と `marginal_value`（双対変数＝能力を1単位増やした際の目的関数改善額）を含みます。 |
 
@@ -326,9 +364,15 @@ CLI の `--objective` は入力 JSON の `config.profit_maximization` より優�
 
 欠品・安全在庫割れ・能力ボトルネックはありません。このサンプルは利益が十分にあるため、`--objective cost` と `--objective profit` で同じ計画になります。
 
+最終計画のコスト（`cost_summary.final_plan`）:
+
+| 生産 | 調達 | 輸送 | 在庫保管 | 期末在庫の評価 | 合計 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 380.00 | 660.00 | 190.00 | 208.00 | -153.78 | 1,284.22 |
+
 ### 8.3 能力不足のときの出力例
 
-ラインを `max_capacity: 100`（`available_hours_per_week: 50`）に絞ると、Week 2 と Week 4 の需要がそれぞれ 20個欠品し、次の `bottlenecks` が出ます。
+ラインを `max_capacity: 100`（`available_hours_per_week: 50`）に絞ると、Week 4 の需要が 20個欠品し、次の `bottlenecks` が出ます。
 
 ```json
 "bottlenecks": [
@@ -382,7 +426,7 @@ cargo run --release --bin scm-lp-server
 1. **画面1：全体ダッシュボード**（生産工場ライン別・週別稼働率、拠点間輸送フロー、サプライヤー発注量、欠品サマリ）
 2. **画面2：SKUレベル PSI 明細ビュー**（拠点×品目フィルタ・差分ハイライト付きの週次 PSI マトリクス）
 3. **画面3：AI 要因診断・自然言語 Q&A コンソール**（「なぜ欠品が発生するのか？」等の自然言語質問に対する数理因果トレース & Gemini 連携回答）
-4. **画面4：データ入力**（マスタ 7 表・トランザクション 5 表を表形式で追加・編集・削除）
+4. **画面4：データ入力**（マスタ 12 表・トランザクション 11 表を表形式で追加・編集・削除）
 
 画面4の使い方:
 * 入力内容はブラウザ（`localStorage`）に自動保存されます。サーバーには保存しません。再読込すると保存データを自動で読み込みます。保存できるのは1件だけで、サンプルシナリオを選んでから編集すると上書きされます。ブラウザのデータを消した場合も失われるので、残したいデータは JSON 保存してください。
@@ -405,6 +449,13 @@ cargo run --release --bin scm-lp-server
 ./target/release/scm-lp-cli --input examples/basic_2echelon_request.json --objective profit
 ```
 
+**実行ログ**: CLI とサーバは、計算ごとに1行の JSON を書けます。品目名と数量は、`debug` のエラー文にだけ含まれます。
+
+| 環境変数 | 内容 |
+| :--- | :--- |
+| `SCM_LP_LOG` | `off` / `error` / `warn` / `info` / `debug`。既定はサーバが `info`、CLI が `off` |
+| `SCM_LP_LOG_FILE` | 追記するファイル。未設定なら標準エラー出力 |
+
 ### 9.5 Excel / CSV テンプレートを用いたワークフロー
 
 JSON を直接記述する代わりに、`templates/csv/` フォルダ内の CSV ファイル群を表計算ソフト（Excel / Google スプレッドシート等）で編集し、同梱の Python スクリプトでリクエスト JSON に一括変換できます。
@@ -421,7 +472,7 @@ python templates/csv_to_json.py \
   --output response_from_csv.json
 ```
 
-`templates/csv/` には以下の13ファイルが用意されています：
+`templates/csv/` には以下の24ファイルが用意されています：
 * [`config.json`](templates/csv/config.json): ソルバー設定パラメータ
 * [`facts.csv`](templates/csv/facts.csv): 週次販売需要・計画テーブル
 * [`item_locations.csv`](templates/csv/item_locations.csv): 拠点×品目マスタ（LT・ロット・単価・原価・販売変動費・調達可否）
@@ -432,9 +483,23 @@ python templates/csv_to_json.py \
 * [`init_inventory.csv`](templates/csv/init_inventory.csv): 期首初期在庫
 * [`scheduled_receipts.csv`](templates/csv/scheduled_receipts.csv): 確定入荷予定
 * [`capacity_overrides.csv`](templates/csv/capacity_overrides.csv): 週別ライン能力オーバーライド
+* [`quantity_limits.csv`](templates/csv/quantity_limits.csv): 週別の数量の上下限
+* [`transport_capacities.csv`](templates/csv/transport_capacities.csv): 区間ごとの輸送能力
+* [`calendar_closures.csv`](templates/csv/calendar_closures.csv): 休業週
 * [`line_eligibility.csv`](templates/csv/line_eligibility.csv): 代替ライン
 * [`uom_factors.csv`](templates/csv/uom_factors.csv): 保管単位の換算係数
 * [`init_lots.csv`](templates/csv/init_lots.csv): 期首ロット（失効週）
+* [`demand_classes.csv`](templates/csv/demand_classes.csv): 需要区分
+* [`demand_details.csv`](templates/csv/demand_details.csv): 需要の区分別の内訳
+* [`plan_change_limits.csv`](templates/csv/plan_change_limits.csv): 変動幅の上限
+* [`handling_capacities.csv`](templates/csv/handling_capacities.csv): 荷役能力
+* [`transport_vehicles.csv`](templates/csv/transport_vehicles.csv): 輸送手段
+* [`sourcing_quotas.csv`](templates/csv/sourcing_quotas.csv): 供給元の配分
+* [`lead_time_periods.csv`](templates/csv/lead_time_periods.csv): 期間別のリードタイム
+* [`cost_tiers.csv`](templates/csv/cost_tiers.csv): 数量別の単価
+* [`substitutions.csv`](templates/csv/substitutions.csv): 後継品への切り替え
+
+部分計画をするときは、同じフォルダに `planning_scope.json` を置きます（形式は [データ辞書 3.22](docs/data_dictionary.md#322-部分計画とデプロイメント-planning_scope--configplan_mode)）。
 
 ---
 
@@ -458,14 +523,18 @@ docker run --rm -p 8080:8080 -e PORT=8080 scm-lp-optimizer:latest
 
 * **`GET /`**: 組み込み 4画面 Web コンソール（全体ダッシュボード / SKUレベル PSI 明細 / AI 要因診断 Q&A / データ入力）
 * **`GET /examples`**: 画面のサンプルシナリオ（JSON）
-* **`GET /health`**: ヘルスチェック用エンドポイント
+* **`GET /health`**: ヘルスチェック用エンドポイント。版数と、このビルドで使える `config.solver` の値を返します（CLI では `--version`）
   ```json
-  {"engine": "clarabel-pure-rust", "service": "scm-lp-optimizer", "status": "ok"}
+  {"engine": "clarabel-pure-rust", "service": "scm-lp-optimizer", "solvers": ["lp", "highs", "milp"], "status": "ok", "version": "0.1.0"}
   ```
 * **`POST /optimize`**: 最適化実行エンドポイント（最大ペイロードサイズ: 64 MB）
   * Request Body: `OptimizeRequestPayload` JSON
   * Response Body (HTTP 200): `OptimizeResponsePayload` JSON（項目は 7.2 を参照）
   * Response Body (HTTP 400): 入力検証エラー（週次軸の不整合など）の詳細メッセージ
+  * Response Body (HTTP 409): 取り消した計算。`status` は `"cancelled"`
+  * 要求ヘッダ `X-Run-Id`（任意、16〜64 文字の英数字とハイフン）: 計算の番号。省略するとサーバが決めます。応答の同じヘッダで返します
+* **`GET /runs`**: 実行中の計算の一覧。サーバと同じ端末からだけ使えます。`SCM_LP_ADMIN_TOKEN` を設定すると、`Authorization: Bearer <トークン>` を付けた要求だけが使えます
+* **`DELETE /runs/{id}`**: 計算の取り消し。番号を知っていれば取り消せます（受け付けると 202、該当がなければ 404）。Clarabel は、実行中の求解が1回終わってから止まります
 * **`POST /ask`**: 自然言語による欠品・ボトルネック要因診断エンドポイント
   * Request Body: `AskRequestPayload` JSON（`question`, `request`, 任意で `response`, `gemini_api_key`）
   * Response Body (HTTP 200): `AskResponsePayload` JSON（`engine`, `answer_markdown`, `matched_diagnostics`, `suggested_actions`, `related_skus`）。Gemini は `gemini_api_key` か環境変数 `GEMINI_API_KEY` がある場合に使います
@@ -509,15 +578,35 @@ scm-lp-optimizer/
 ├── src/
 │   ├── lib.rs                         # ライブラリエントリポイント (run_optimization・SolverBackend 切替・確定セル緩和の再求解)
 │   ├── schema.rs                      # 入出力 JSON データモデル (Serde 構造体・デフォルト値)
+│   ├── run.rs                         # 実行の記録・ログ・取り消し
+│   ├── cost_items.rs                  # 費用項目の一覧（名前・分類・重み）
 │   ├── lookups.rs                     # マスタ辞書構築・ロット丸め・能力カレンダー展開
 │   ├── graph.rs                       # トポロジカル順序・需要伝播・安全在庫目標・入荷バケット化
 │   ├── lp_model/                      # LPモデル構築・目的関数・等式/不等式制約の定式化
 │   │   ├── mod.rs                     # 共通型・定数・LpModel ヘルパー（引当週 drawn_weeks、BOM/輸送の引当、能力カレンダー参照）
 │   │   ├── cost.rs                    # 付加価値コスト・ペアコスト・利益警告・供給単位コスト計算
 │   │   ├── builder.rs                 # バックエンド非依存 LP モデル構築 (build_lp_model)
-│   │   └── formulator.rs              # 疎行列 LP 定式化・確定セル緩和 (formulate_lp / apply_relax_firm)
+│   │   ├── discrete.rs                # MILP の固定量・固定費と、整数で解く週の設定
+│   │   ├── soft.rs                    # 費用を払って超えられる制約（能力拡張・最低稼働・最大在庫・安全在庫の設定）
+│   │   ├── limits/                    # 週別の上限・輸送能力・休業週・変動幅（検査・読み取り・確定数量との調整・制約行）
+│   │   ├── demand.rs                  # 需要区分・優先順位・最大遅延
+│   │   ├── sourcing.rs                # 供給元の配分
+│   │   ├── logistics.rs               # 荷役・輸送手段・入出庫の処理日数
+│   │   ├── periods.rs                 # 期間別のリードタイム・生産レート・歩留まり
+│   │   ├── tiers.rs                   # 数量別の単価
+│   │   ├── shelf_life.rs              # 有効期限
+│   │   ├── substitution.rs            # 後継品への切り替え
+│   │   ├── freeze.rs                  # 部分計画とデプロイメントで固定する数量
+│   │   ├── lp.rs                      # 組み立て中の LP（列・制約行の追加、FormulatedLp）
+│   │   ├── objective.rs               # 目的関数の係数・期末在庫の価値・計画の安定化
+│   │   ├── balance.rs                 # 在庫収支の制約
+│   │   ├── capacity.rs                # ライン・拠点・保管の能力、安全在庫、代替ライン
+│   │   ├── routes.rs                  # 経路別の輸送量（動的調達）
+│   │   └── formulator.rs              # 疎行列 LP の組み立て・確定セル緩和 (formulate_lp / apply_relax_firm)
 │   ├── solver_clarabel.rs             # Clarabel CSC疎行列変換・求解・双対変数抽出（SolveResult 定義）
-│   ├── milp.rs                        # HiGHS バックエンド（MILP のロット Z / セットアップ Y、単体法 LP: solve_highs）
+│   ├── solver_highs.rs                # HiGHS の呼び出し（単体法・分枝カット、前の解からの再求解: HighsRun）
+│   ├── solver_highs_missing.rs        # HiGHS なしのビルドで使う代わり
+│   ├── milp.rs                        # MILP の定式化（ロット Z / セットアップ Y）
 │   ├── report.rs                      # 解の警告（確定セル未達・内訳非保存）と代替ライン使用量 (alt_line_usage)
 │   ├── postprocess/                   # LP解 → 整数計画への後処理パイプライン
 │   │   ├── mod.rs                     # パイプライン (extract_postprocess_output)・facts への書き戻し
@@ -525,12 +614,18 @@ scm-lp-optimizer/
 │   │   ├── lanes.rs                   # 調達元ごとの引当（動的調達は経路別の出荷表）
 │   │   ├── capacity_clip.rs           # ライン/拠点能力クリップ（数量・時間モード共通、代替ライン溢れ）
 │   │   ├── transport_clip.rs          # 上流供給連動クリップ (PMU-9b)
-│   │   └── excess_clip.rs             # 過剰在庫クリップ (L-10)
+│   │   ├── excess_clip.rs             # 過剰在庫クリップ (L-10)
+│   │   ├── limit_clip.rs              # 週別の上限への収め直し
+│   │   └── substitution.rs            # 最終計画での代替量の計算
 │   ├── analytics/                     # 計画分析
 │   │   ├── mod.rs                     # ライン別週次稼働率・輸送フロー・SKU別PSI明細
+│   │   ├── costs.rs                   # 総コストと内訳 (cost_summary)
+│   │   ├── deviations.rs              # 能力の拡張・超過・未達 (capacity_deviations)
+│   │   ├── demand.rs                  # 需要区分別の充足 (demand_fulfillment)
+│   │   ├── logistics.rs               # 荷役量・台数・配分の実績
 │   │   └── diagnosis.rs               # 欠品・安全在庫割れの上流因果トレースと What-If アクション
 │   ├── qa.rs                          # 自然言語Q&A（質問意図・対象の判定、節ごとの Markdown 生成）& Gemini連携
-│   ├── ui.html                        # 単一バイナリ組み込み 4画面 Web コンソール UI
+│   ├── ui/                            # 4画面 Web コンソール UI（ビルド時に1ページにまとめて実行ファイルに組み込む）
 │   └── bin/
 │       ├── cli.rs                     # CLI バイナリ (scm-lp-cli)
 │       ├── server.rs                  # HTTP REST & Web UI サーバーバイナリ (scm-lp-server)
@@ -540,8 +635,11 @@ scm-lp-optimizer/
 │   │   └── dashboard_overview.png     # Web コンソール画面スクリーンショット
 │   ├── mathematical_formulation.md    # 数理最適化モデル・定式化・ポスト処理の詳細解説
 │   ├── data_dictionary.md             # 入出力マスタ・トランザクション全項目リファレンス
+│   ├── sap_apo_snp_gap_analysis.md    # SAP APO SNP オプティマイザとの機能比較
+│   ├── performance.md                 # 規模別・ソルバー別の計算時間
 │   └── cloud_run_deployment.md        # Cloud Run デプロイ手順・Python連携ガイド
 ├── examples/
+│   ├── benchmark.rs                   # 計算時間の計測 (cargo run --release --example benchmark)
 │   ├── basic_2echelon_request.json    # サンプル入力（原材料調達 -> 工場製造 -> DC輸送の4週間計画）
 │   └── basic_2echelon_response.json   # サンプル出力（上記サンプルの最適化結果）
 ├── templates/
@@ -554,6 +652,22 @@ scm-lp-optimizer/
     ├── milp_solver_test.rs            # MILP ソルバーの停止・時間制限
     ├── profit_objective_test.rs       # 利益最大化モード
     ├── parity_test.rs                 # openSCM との数値パリティ（7シナリオ、互換モード）
+    ├── limits_test.rs                 # 週別の上限・輸送能力・最大ロット・休業週
+    ├── route_lots_and_caps_test.rs    # 経路別の輸送ロット・配分と動的調達の併用・調達能力
+    ├── psi_balance_test.rs            # PSI 明細の収支
+    ├── cost_summary_test.rs           # 総コストと内訳
+    ├── fixed_costs_test.rs            # 固定の段取り時間・材料消費・発注費と、整数で解く週（MILP）
+    ├── soft_limits_test.rs            # 能力拡張・最低稼働・最大在庫・安全在庫の数量指定（乱数検査を含む）
+    ├── demand_priority_test.rs        # 需要区分・遅延・変動幅・費用が原因の欠品（乱数検査を含む）
+    ├── logistics_test.rs              # 荷役・輸送手段・配分・処理日数（乱数検査を含む）
+    ├── periods_test.rs                # 期間別のリードタイム・生産レート・歩留まり
+    ├── cost_tiers_test.rs             # 数量別の単価
+    ├── shelf_life_test.rs             # 有効期限
+    ├── substitution_test.rs           # 後継品
+    ├── partial_planning_test.rs       # 部分計画とデプロイメント
+    ├── common/                        # テストの共通処理
+    ├── run_control_test.rs            # 実行の記録・ログ・取り消し
+    ├── planning_options_test.rs       # コストの重み・制約の切り替え・保管コスト基準・品目別ペナルティ・スレッド数・版数
     ├── scm_fixes_test.rs              # SCM/MRP 修正（輸送フロー配分・誤差の丸め・期末在庫評価・動的調達のPSI）の回帰テスト
     └── parity/                        # パリティ用フィクスチャと生成スクリプト gen_parity.py
 ```
@@ -562,8 +676,10 @@ scm-lp-optimizer/
 
 | ドキュメント | 内容 |
 | :--- | :--- |
-| [**数理モデル・アルゴリズム解説 (`docs/mathematical_formulation.md`)**](docs/mathematical_formulation.md) | 決定変数、目的関数、在庫収支・BOM・輸送・能力制約の厳密な数式定義、および4段階ポスト処理アルゴリズムの詳細 |
+| [**数理モデル・アルゴリズム解説 (`docs/mathematical_formulation.md`)**](docs/mathematical_formulation.md) | 決定変数、目的関数、在庫収支・BOM・輸送・能力制約の厳密な数式定義、および5段階ポスト処理アルゴリズムの詳細 |
 | [**データ辞書・スキーマ定義 (`docs/data_dictionary.md`)**](docs/data_dictionary.md) | 入力マスタ・トランザクション・`config` パラメータおよび出力 JSON の全フィールドの型・デフォルト値・業務上の意味 |
+| [**SAP APO SNP との機能比較 (`docs/sap_apo_snp_gap_analysis.md`)**](docs/sap_apo_snp_gap_analysis.md) | SAP APO SNP オプティマイザの50項目との対応状況と、残る不足 |
+| [**計算時間の計測 (`docs/performance.md`)**](docs/performance.md) | 規模別・ソルバー別の計算時間、優先順位で解くときの時間、ロットへの丸めの影響、計測プログラムの使い方。 |
 | [**Cloud Run デプロイ・外部連携ガイド (`docs/cloud_run_deployment.md`)**](docs/cloud_run_deployment.md) | Docker ビルド、`gcloud run deploy` コマンド例、IAM 認証、Python クライアントや CLI サブプロセスからの連携実装パターン |
 
 ---

@@ -4,25 +4,40 @@
 
 use std::collections::HashMap;
 
+use crate::lp_model::cost::weighted_supply_unit_costs;
+use crate::lp_model::objective::{objective_coeffs, ObjectiveCoeffs};
 use crate::lp_model::LpModel;
 use crate::schema::{
-    CausalFactor, LineUtilizationRow, OptimizeRequestPayload, RootCauseDiagnostic, SkuPsiDetailRow,
+    BomRow, CausalFactor, HandlingLoadRow, LineUtilizationRow, OptimizeRequestPayload, RootCauseDiagnostic, SkuPsiDetailRow,
     TransportRouteRow, WhatIfAction,
 };
 
+use super::logistics::handling_loads;
+
 /// Read-only lookups shared by every diagnosis.
 struct DiagnosisContext<'a> {
-    psi_map: HashMap<(String, String, String), &'a SkuPsiDetailRow>,
-    line_util_map: HashMap<(String, String, String), &'a LineUtilizationRow>,
+    psi_map: HashMap<(&'a str, &'a str, &'a str), &'a SkuPsiDetailRow>,
+    line_util_map: HashMap<(&'a str, &'a str, &'a str), &'a LineUtilizationRow>,
+    /// `transport_routes` by `(to_location, sku)`, and `bom` by `(target_location, parent_sku)`.
+    routes: HashMap<(&'a str, &'a str), Vec<&'a TransportRouteRow>>,
+    bom: HashMap<(&'a str, &'a str), Vec<&'a BomRow>>,
     week_idx_map: HashMap<&'a str, usize>,
     model: &'a LpModel,
     req: &'a OptimizeRequestPayload,
+    /// Weighted objective coefficients, and the cheapest cost of supplying a unit of each pair.
+    costs: ObjectiveCoeffs,
+    supply: Vec<f64>,
+    handling: Vec<HandlingLoadRow>,
 }
 
 impl DiagnosisContext<'_> {
+    /// Utilization of a line, or `None` when line capacity does not limit the plan.
     fn line_util(&self, loc: &str, line: &str, week: &str) -> Option<&LineUtilizationRow> {
+        if !self.model.production_capacity_on {
+            return None;
+        }
         self.line_util_map
-            .get(&(loc.to_string(), line.to_string(), week.to_string()))
+            .get(&(loc, line, week))
             .copied()
     }
 }
@@ -69,14 +84,29 @@ pub fn compute_root_causes(
     model: &LpModel,
     req: &OptimizeRequestPayload,
 ) -> Vec<RootCauseDiagnostic> {
+    let costs = objective_coeffs(model, &req.config);
+    let supply = weighted_supply_unit_costs(model, &costs.pairs, req.config.cost_weights.transport);
+    let mut routes: HashMap<_, Vec<_>> = HashMap::new();
+    for r in &req.transport_routes {
+        routes.entry((r.to_location.as_str(), r.sku.as_str())).or_default().push(r);
+    }
+    let mut bom: HashMap<_, Vec<_>> = HashMap::new();
+    for b in &req.bom {
+        bom.entry((b.target_location.as_str(), b.parent_sku.as_str())).or_default().push(b);
+    }
     let ctx = DiagnosisContext {
+        routes,
+        bom,
+        costs,
+        supply,
+        handling: handling_loads(model, psi_rows),
         psi_map: psi_rows
             .iter()
-            .map(|r| ((r.location.clone(), r.sku.clone(), r.week_start.clone()), r))
+            .map(|r| ((r.location.as_str(), r.sku.as_str(), r.week_start.as_str()), r))
             .collect(),
         line_util_map: line_utils
             .iter()
-            .map(|r| ((r.location.clone(), r.line_id.clone(), r.week_start.clone()), r))
+            .map(|r| ((r.location.as_str(), r.line_id.as_str(), r.week_start.as_str()), r))
             .collect(),
         week_idx_map: model.weeks.iter().enumerate().map(|(i, w)| (w.as_str(), i)).collect(),
         model,
@@ -85,15 +115,16 @@ pub fn compute_root_causes(
 
     psi_rows
         .iter()
-        .filter(|row| row.shortage_qty > 1e-4 || row.safety_stock_deficit > 1e-4)
+        .filter(|row| row.shortage_qty > 1e-4 || row.lost_qty > 1e-4 || row.safety_stock_deficit > 1e-4)
         .map(|row| diagnose_single_row(&ctx, row))
         .collect()
 }
 
 fn diagnose_single_row(ctx: &DiagnosisContext<'_>, row: &SkuPsiDetailRow) -> RootCauseDiagnostic {
-    let is_shortage = row.shortage_qty > 1e-4;
+    let short = row.shortage_qty + row.lost_qty;
+    let is_shortage = short > 1e-4;
     let t = *ctx.week_idx_map.get(row.week_start.as_str()).unwrap_or(&0);
-    let deficit_amount = if is_shortage { row.shortage_qty } else { row.safety_stock_deficit };
+    let deficit_amount = if is_shortage { short } else { row.safety_stock_deficit };
 
     let mut trace = Trace {
         primary_cause: "複合的な供給制約".to_string(),
@@ -105,17 +136,17 @@ fn diagnose_single_row(ctx: &DiagnosisContext<'_>, row: &SkuPsiDetailRow) -> Roo
     check_frozen_fence(ctx, &mut trace, row, t);
 
     // Case A: Node is replenished via transport routes (e.g. DC receiving from Plant)
-    for route in ctx
-        .req
-        .transport_routes
-        .iter()
-        .filter(|r| r.to_location == row.location && r.sku == row.sku)
-    {
+    for route in ctx.routes.get(&(row.location.as_str(), row.sku.as_str())).into_iter().flatten() {
         inspect_incoming_route(ctx, &mut trace, row, route, t, deficit_amount);
     }
 
     // Case B: Node produces directly (e.g. Plant SKU has direct demand or shortage)
     check_own_line(ctx, &mut trace, row, deficit_amount);
+    check_limits(ctx, &mut trace, row, t);
+    check_handling(ctx, &mut trace, row, t);
+    if is_shortage {
+        check_cost_choice(ctx, &mut trace, row, t, short);
+    }
 
     if trace.actions.is_empty() {
         push_init_inv_action(
@@ -142,13 +173,195 @@ fn diagnose_single_row(ctx: &DiagnosisContext<'_>, row: &SkuPsiDetailRow) -> Roo
         location: row.location.clone(),
         sku: row.sku.clone(),
         week_start: row.week_start.clone(),
-        shortage_qty: row.shortage_qty,
+        shortage_qty: short,
         ss_deficit_qty: row.safety_stock_deficit,
         primary_cause: trace.primary_cause,
         narrative,
         factors: trace.factors,
         actions: trace.actions,
     }
+}
+
+/// Weekly limits and maximum lots that leave no room for more supply of `row`, at the node itself and at
+/// the plants that ship to it.
+fn check_limits(ctx: &DiagnosisContext<'_>, trace: &mut Trace, row: &SkuPsiDetailRow, t: usize) {
+    let m = ctx.model;
+    let l = &m.limits;
+    let Some(&p) = m.pair_idx_map.get(&(row.location.clone(), row.sku.clone())) else { return };
+    let psi = |p: usize, t: usize| {
+        let pair = &m.all_pairs[p];
+        ctx.psi_map.get(&(pair.location.as_str(), pair.sku.as_str(), m.weeks[t].as_str()))
+    };
+    // `(what, pair, week, quantity, limit, smallest step up)`.
+    let mut full: Vec<(&str, usize, usize, f64, f64, f64)> = Vec::new();
+    let mut production = |p: usize, t: usize| {
+        if let (Some(&max), Some(r)) = (l.production.get(&(p, t)), psi(p, t)) {
+            full.push(("生産数量", p, t, r.production_qty as f64, max, m.production_lots(p, t).1 as f64));
+        }
+    };
+    production(p, t);
+    let sources: Vec<(usize, usize)> = m.edge_index.into[p]
+        .iter()
+        .filter_map(|&e| Some((e, m.ship_week(e, t)?)))
+        .collect();
+    for &(e, ship) in &sources {
+        production(m.transport_edges[e].0, ship);
+    }
+    if let Some(te) = m.order_week(p, t) {
+        if let (Some(&max), Some(r)) = (l.order.get(&(p, te)), psi(p, te)) {
+            full.push(("発注数量", p, te, r.order_release_qty as f64, max, m.procurement_lots(p, te).1 as f64));
+        }
+    }
+    if let Some(&max) = l.receipt.get(&(p, t)) {
+        let receipts = (row.production_qty + row.transport_in_qty + row.procurement_in_qty) as f64 + row.scheduled_receipt_qty;
+        full.push(("総入庫数量", p, t, receipts, max, 1.0));
+    }
+    for &(e, ship) in &sources {
+        let share = |e: usize, r: &SkuPsiDetailRow| m.edge_routes[e].mult * r.transport_in_qty as f64;
+        if l.free_edges.contains(&e) {
+            // The split over the routes is not in the PSI rows: only a closed route is certain.
+            if l.edge.get(&(e, t)) == Some(&0.0) {
+                full.push(("輸送数量", p, t, 0.0, 0.0, 1.0));
+            }
+            continue;
+        }
+        if let Some(&max) = l.edge.get(&(e, t)) {
+            full.push(("輸送数量", p, t, share(e, row), max, m.route_lots(e, t).1 as f64));
+        }
+        for s in l.shared.iter().filter(|s| s.edges.iter().any(|x| x.0 == e)) {
+            let Some(cap) = s.cap[ship] else { continue };
+            let load: f64 = s
+                .edges
+                .iter()
+                .filter_map(|&(e, coeff)| {
+                    let r = psi(m.transport_edges[e].1, m.arrival_week(e, ship)?)?;
+                    Some(coeff * share(e, r))
+                })
+                .sum();
+            let step = s.edges.iter().find(|x| x.0 == e).map_or(1.0, |x| x.1) * m.route_lots(e, t).1 as f64;
+            full.push(("輸送能力", p, ship, load, cap, step));
+        }
+    }
+    for (what, at, week, qty, limit, step) in full {
+        if qty + step <= limit + 1e-6 {
+            continue;
+        }
+        let (pair, w) = (&m.all_pairs[at], &m.weeks[week]);
+        trace.primary_cause = format!("{} の {} {what}の上限（{w}週 {limit:.0}）への到達", pair.location, pair.sku);
+        trace.add(Factor {
+            category: "quantity_limit",
+            location: &pair.location,
+            target_id: &pair.sku,
+            week_start: w,
+            summary: format!(
+                "{} の {}（{w}週）の{what}は {qty:.0} で、上限 {limit:.0}（最大ロット・数量上限・輸送能力・休業・計画変動幅）のためこれ以上増やせません。",
+                pair.location, pair.sku
+            ),
+            metric_label: what,
+            metric_value: qty,
+            limit_value: Some(limit),
+        });
+    }
+}
+
+/// The location, or one that ships to it, cannot move more goods.
+fn check_handling(ctx: &DiagnosisContext<'_>, trace: &mut Trace, row: &SkuPsiDetailRow, t: usize) {
+    let m = ctx.model;
+    let key = (row.location.clone(), row.sku.clone());
+    let Some(&p) = m.pair_idx_map.get(&key) else { return };
+    // Here, and where the goods are shipped from.
+    let mut places = vec![(row.location.as_str(), t)];
+    for &e in &m.edge_index.into[p] {
+        if let Some(ship) = m.ship_week(e, t) {
+            places.push((m.all_pairs[m.transport_edges[e].0].location.as_str(), ship));
+        }
+    }
+    for (location, week) in places {
+        for h in ctx.handling.iter().filter(|h| h.location == location && h.week_start == m.weeks[week]) {
+            let (Some(cap), load) = (h.max_capacity, h.inbound + h.outbound) else { continue };
+            if load + 1.0 <= cap {
+                continue;
+            }
+            trace.primary_cause = format!("{location} の荷役能力の上限（{}週 {cap:.0}）への到達", h.week_start);
+            trace.add(Factor {
+                category: "handling_capacity",
+                location,
+                target_id: &row.sku,
+                week_start: &h.week_start,
+                summary: format!("{location}（{}週）の入出庫量 {load:.0} が荷役能力 {cap:.0} に達しているため、これ以上動かせません。", h.week_start),
+                metric_label: "入出庫量",
+                metric_value: load,
+                limit_value: Some(cap),
+            });
+        }
+    }
+}
+
+/// The plan leaves demand open because supplying it costs more than the shortage.
+fn check_cost_choice(ctx: &DiagnosisContext<'_>, trace: &mut Trace, row: &SkuPsiDetailRow, t: usize, short: f64) {
+    let m = ctx.model;
+    let cfg = &ctx.req.config;
+    let Some(&p) = m.pair_idx_map.get(&(row.location.clone(), row.sku.clone())) else { return };
+    let supply = ctx.supply[p];
+    if supply <= 0.0 {
+        return;
+    }
+    // What is short is the cheapest part of the demand.
+    let factor = m.demand_model.segments.get(&p).map_or(1.0, |s| {
+        s.iter().filter(|s| s.qty[t] > 0.0).map(|s| s.factor).fold(f64::INFINITY, f64::min)
+    });
+    let factor = if factor.is_finite() { factor } else { 1.0 };
+    let waiting = if m.backorder_pairs.contains(&p) {
+        let weeks = m.demand_model.max_delay.get(&p).map_or(m.t_len - t, |&d| d.min(m.t_len - t));
+        ctx.costs.backlog[p] * weeks as f64
+    } else {
+        0.0
+    };
+    let penalty = factor * (ctx.costs.shortage(m, cfg, p, t) + waiting);
+    let limited = trace.factors.iter().any(|f| f.category != "local_balance" && f.category != "upstream_transport");
+    let milp = crate::lp_model::discrete::is_milp(ctx.req);
+    let fixed = if milp && !limited && row.lp_shortage_qty > 1e-4 {
+        ctx.costs.setup[p] + cfg.cost_weights.procurement * m.fixed_order_cost.get(&p).copied().unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let needed = supply + fixed / short;
+    if penalty >= needed {
+        return;
+    }
+    let (loss, field) =
+        if cfg.profit_maximization { ("売上（販売費用を引いた単価）", "price") } else { ("欠品ペナルティ", "shortage_penalty") };
+    trace.primary_cause = format!("{loss} {penalty:.2} が供給コスト {needed:.2} を下回るため、欠品を選択（費用要因）");
+    trace.add(Factor {
+        category: "cost_tradeoff",
+        location: &row.location,
+        target_id: &row.sku,
+        week_start: &row.week_start,
+        summary: format!(
+            "1個あたりの{loss}は {penalty:.2}、供給コスト（材料・生産・輸送{}）は {needed:.2} です。供給しない方が安いため、能力の空きに関係なく {short:.0} 個を欠品にしています。",
+            if fixed > 0.0 { "・固定費" } else { "" }
+        ),
+        metric_label: "1個あたりの欠品の費用",
+        metric_value: penalty,
+        limit_value: Some(needed),
+    });
+    if cfg.profit_maximization {
+        return;
+    }
+    let raised = (needed * 1.1).ceil();
+    trace.actions.insert(
+        0,
+        WhatIfAction {
+            action_type: "increase_shortage_penalty".to_string(),
+            label: format!("{} の {} の {field} を {raised:.0} に引き上げ", row.location, row.sku),
+            description: "欠品ペナルティを供給コストより高くして、能力の範囲で需要を満たす計画にします。".to_string(),
+            target_location: row.location.clone(),
+            target_id: row.sku.clone(),
+            week_start: None,
+            recommended_delta: raised - penalty,
+            new_value: raised,
+        },
+    );
 }
 
 /// Step 1: the local symptom at `(location, sku, week_start)`.
@@ -169,7 +382,7 @@ fn add_local_balance(trace: &mut Trace, row: &SkuPsiDetailRow, is_shortage: bool
             total_sup,
             row.opening_inv,
             total_sup - row.opening_inv,
-            row.shortage_qty
+            deficit_amount
         )
     } else {
         format!(
@@ -191,13 +404,8 @@ fn add_local_balance(trace: &mut Trace, row: &SkuPsiDetailRow, is_shortage: bool
 
 /// The week lies inside this node's production / replenishment fence.
 fn check_frozen_fence(ctx: &DiagnosisContext<'_>, trace: &mut Trace, row: &SkuPsiDetailRow, t: usize) {
-    let Some(f_row) = ctx
-        .model
-        .facts_lookup
-        .get(&(row.location.clone(), row.sku.clone(), row.week_start.clone()))
-    else {
-        return;
-    };
+    let pair = ctx.model.pair_idx_map.get(&(row.location.clone(), row.sku.clone()));
+    let Some(f_row) = pair.and_then(|&p| ctx.model.fact(p, t)) else { return };
     let p_fence = f_row.production_fence_weeks.unwrap_or(0);
     let r_fence = f_row.replenishment_fence_weeks.unwrap_or(0);
     if (row.can_produce && (t as i64) < p_fence) || ((row.can_replenish || row.can_procure) && (t as i64) < r_fence) {
@@ -314,7 +522,7 @@ fn inspect_incoming_route(
 
     let Some(up_psi) = ctx
         .psi_map
-        .get(&(route.from_location.clone(), route.sku.clone(), ship_w.clone()))
+        .get(&(route.from_location.as_str(), route.sku.as_str(), ship_w.as_str()))
     else {
         return;
     };
@@ -392,16 +600,10 @@ fn inspect_upstream_bom_children(
     ship_t: usize,
     deficit_amount: f64,
 ) {
-    let bom_children = ctx
-        .req
-        .bom
-        .iter()
-        .filter(|b| b.target_location == from_location && b.parent_sku == parent_sku);
-
-    for b in bom_children {
+    for b in ctx.bom.get(&(from_location, parent_sku)).into_iter().flatten() {
         let Some(child_psi) = ctx
             .psi_map
-            .get(&(from_location.to_string(), b.child_sku.clone(), ship_w.to_string()))
+            .get(&(from_location, b.child_sku.as_str(), ship_w))
         else {
             continue;
         };
@@ -474,10 +676,11 @@ fn push_line_capacity_action(
     if lu.capacity_mode == "hours" {
         let sk = (location.to_string(), sku.to_string());
         let rph = model
-            .lookups
-            .sku_production_rate
+            .pair_idx_map
             .get(&sk)
-            .map(|r| (r.rate_per_hour * r.yield_rate).max(1e-9))
+            .zip(model.weeks.iter().position(|w| w == week_start))
+            .and_then(|(&p, t)| model.hours_per_unit(p, t))
+            .map(|h| (1.0 / h).max(1e-9))
             .unwrap_or(1.0);
         let extra_hours = (extra_qty / rph).ceil();
         actions.push(WhatIfAction {

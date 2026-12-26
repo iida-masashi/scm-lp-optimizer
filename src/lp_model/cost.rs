@@ -4,6 +4,7 @@ use crate::graph::supplier_to_consumer_order;
 use crate::lookups::MasterLookups;
 use crate::schema::{ModelWarning, SolverConfig};
 
+use super::route_unit_cost;
 use super::LpModel;
 
 /// Per-pair objective coefficients (`compute_pair_cost_coeffs`).
@@ -56,9 +57,7 @@ fn net_price(model: &LpModel, key: &(String, String), price: f64) -> f64 {
 
 /// The `unit_price` of pair `p` in week `t`, if the facts row has one.
 fn weekly_price(model: &LpModel, p: usize, t: usize) -> Option<f64> {
-    let pair = &model.all_pairs[p];
-    let key = (pair.location.clone(), pair.sku.clone(), model.weeks[t].clone());
-    model.facts_lookup.get(&key).and_then(|r| r.unit_price)
+    model.fact(p, t).and_then(|r| r.unit_price)
 }
 
 /// Cost of one unit short in week `t`: in profit maximization a weekly `unit_price` wins over the
@@ -124,6 +123,7 @@ pub fn profit_warnings(model: &LpModel, cfg: &SolverConfig) -> Vec<ModelWarning>
     };
     let costs: Vec<PairCost> = (0..model.n).map(|p| compute_pair_cost(model, p, cfg, 0)).collect();
     let supply = compute_supply_unit_costs(model, &costs);
+    let routes = lk.routes_by_destination();
 
     for (p, pair) in model.all_pairs.iter().enumerate() {
         let key = (pair.location.clone(), pair.sku.clone());
@@ -141,11 +141,9 @@ pub fn profit_warnings(model: &LpModel, cfg: &SolverConfig) -> Vec<ModelWarning>
             missing.push("procurement_unit_cost");
         }
         if pair.can_replenish
-            && lk.transport_list.iter().any(|r| {
-                r.to_location == pair.location
-                    && r.sku == pair.sku
-                    && r.transport_cost_per_unit.unwrap_or(0.0) <= 0.0
-            })
+            && routes
+                .get(&(pair.location.as_str(), pair.sku.as_str()))
+                .is_some_and(|l| l.iter().any(|(_, r)| r.transport_cost_per_unit.unwrap_or(0.0) <= 0.0))
         {
             missing.push("transport_cost_per_unit");
         }
@@ -192,6 +190,74 @@ pub fn profit_warnings(model: &LpModel, cfg: &SolverConfig) -> Vec<ModelWarning>
     out
 }
 
+/// Destinations that are supplied by the fastest route although another one is cheaper, counting what the
+/// goods cost at the source. The LP only compares routes with `config.dynamic_sourcing`.
+pub fn cheaper_source_warnings(model: &LpModel, cfg: &SolverConfig) -> Vec<ModelWarning> {
+    if model.legacy {
+        return Vec::new();
+    }
+    let costs: Vec<PairCost> = (0..model.n).map(|p| compute_pair_cost(model, p, cfg, 0)).collect();
+    let supply = compute_supply_unit_costs(model, &costs);
+    let dynamic: HashSet<usize> = model.dynamic_transport_edges.iter().map(|e| e.1).collect();
+    let routes = model.lookups.routes_by_destination();
+    let mut out = Vec::new();
+    for (e, &(src, dst, lt, cost)) in model.transport_edges.iter().enumerate() {
+        if dynamic.contains(&dst) || model.quota_dsts.contains(&dst) {
+            continue;
+        }
+        let used = cost + supply[src];
+        let node = &model.all_pairs[dst];
+        let best = routes
+            .get(&(node.location.as_str(), node.sku.as_str()))
+            .into_iter()
+            .flatten()
+            .filter(|(i, _)| *i != model.edge_routes[e].route)
+            .filter_map(|(_, r)| {
+                let p = *model.pair_idx_map.get(&(r.from_location.clone(), r.sku.clone()))?;
+                let from = &model.all_pairs[p];
+                // A source that only has stock has no supply cost to compare.
+                (from.can_produce || from.can_replenish || from.can_procure)
+                    .then(|| (route_unit_cost(r.transport_cost_per_unit, cfg) + supply[p], r))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((other, r)) = best.filter(|b| b.0 < used - 1e-6 * used.abs().max(1.0)) {
+            out.push(ModelWarning {
+                code: "cheaper_route_not_used".to_string(),
+                location: Some(node.location.clone()),
+                sku: Some(node.sku.clone()),
+                week: None,
+                message: format!(
+                    "リードタイムが最も短い {} からの経路（{lt}週、1個 {used:.2}）だけを使っています。{} からの経路（{}週、1個 {other:.2}）の方が安く済みます。費用で選ぶには config.dynamic_sourcing を true にしてください。",
+                    model.all_pairs[src].location,
+                    r.from_location,
+                    r.transport_lt.unwrap_or(0),
+                ),
+            });
+        }
+    }
+    out
+}
+
+/// Items whose own `shortage_penalty` is below the weekly safety-stock penalty: the plan may leave
+/// their demand unmet to hold safety stock.
+pub fn shortage_penalty_warnings(model: &LpModel, cfg: &SolverConfig) -> Vec<ModelWarning> {
+    let mut keys: Vec<_> = model.lookups.shortage_penalty_map.iter().collect();
+    keys.sort_by(|a, b| a.0.cmp(b.0));
+    keys.into_iter()
+        .filter(|&(_, &penalty)| penalty < cfg.ss_violation_penalty)
+        .map(|(key, penalty)| ModelWarning {
+            code: "shortage_penalty_below_safety_stock".to_string(),
+            location: Some(key.0.clone()),
+            sku: Some(key.1.clone()),
+            week: None,
+            message: format!(
+                "shortage_penalty {penalty} が安全在庫の未達ペナルティ {} を下回るため、需要より安全在庫が優先されることがあります。",
+                cfg.ss_violation_penalty
+            ),
+        })
+        .collect()
+}
+
 /// `compute_pair_cost_coeffs` for one `(location, sku)` pair.
 pub fn compute_pair_cost(model: &LpModel, p: usize, cfg: &SolverConfig, max_prio: i64) -> PairCost {
     let pair = &model.all_pairs[p];
@@ -225,10 +291,11 @@ pub fn compute_pair_cost(model: &LpModel, p: usize, cfg: &SolverConfig, max_prio
         .or(sku_cost)
         .unwrap_or(cfg.procurement_cost);
     let sku_price = model.lookups.price_map.get(&key).copied();
-    let mut shortage = match sku_price {
-        Some(sp) if cfg.profit_maximization => net_price(model, &key, sp),
-        Some(sp) => sp.max(cfg.shortage_penalty),
-        None => cfg.shortage_penalty,
+    let mut shortage = match (model.lookups.shortage_penalty_map.get(&key), sku_price) {
+        (Some(&penalty), _) => penalty,
+        (_, Some(sp)) if cfg.profit_maximization => net_price(model, &key, sp),
+        (_, Some(sp)) => sp.max(cfg.shortage_penalty),
+        _ => cfg.shortage_penalty,
     };
     if let Some(&ap) = model.lookups.allocation_priority_map.get(&pair.location) {
         // Not money, so it would distort the profit objective.
@@ -241,6 +308,11 @@ pub fn compute_pair_cost(model: &LpModel, p: usize, cfg: &SolverConfig, max_prio
 
 /// `compute_supply_unit_costs`: cheapest unit cost to make/ship/buy each pair (suppliers first).
 pub fn compute_supply_unit_costs(model: &LpModel, costs: &[PairCost]) -> Vec<f64> {
+    weighted_supply_unit_costs(model, costs, 1.0)
+}
+
+/// [`compute_supply_unit_costs`] with the route costs multiplied by `transport_weight`.
+pub(crate) fn weighted_supply_unit_costs(model: &LpModel, costs: &[PairCost], transport_weight: f64) -> Vec<f64> {
     let n = model.n;
     let mut order = supplier_to_consumer_order(n, &model.bom_consumers, &model.transport_consumers);
     order.reverse();
@@ -248,12 +320,12 @@ pub fn compute_supply_unit_costs(model: &LpModel, costs: &[PairCost]) -> Vec<f64
     let edge_cost: HashMap<(usize, usize), f64> = model
         .transport_edges
         .iter()
-        .map(|&(s, d, _, c)| ((s, d), c))
+        .map(|&(s, d, _, c)| ((s, d), transport_weight * c))
         .collect();
     let dynamic_dst: HashSet<usize> = model.dynamic_transport_edges.iter().map(|e| e.1).collect();
     let mut dynamic_inbound: HashMap<usize, Vec<(usize, f64)>> = HashMap::new();
     for &(s, d, _lt, c) in &model.dynamic_transport_edges {
-        dynamic_inbound.entry(d).or_default().push((s, c));
+        dynamic_inbound.entry(d).or_default().push((s, transport_weight * c));
     }
     let mut static_inbound: HashMap<usize, Vec<(usize, f64, f64)>> = HashMap::new();
     for (&src_p, edges) in &model.transport_consumers {

@@ -1,7 +1,8 @@
 use std::collections::BTreeSet;
 use std::process::Command;
 
-use crate::run_optimization;
+use crate::run::RunControl;
+use crate::run_optimization_with;
 use crate::schema::{
     AskRequestPayload, AskResponsePayload, OptimizeResponsePayload, OptimizerError,
     RootCauseDiagnostic, WhatIfAction,
@@ -62,9 +63,17 @@ impl Intent {
 
 /// Process a natural-language question about the optimization input & output.
 pub fn answer_question(payload: &AskRequestPayload) -> Result<AskResponsePayload, OptimizerError> {
+    answer_question_with(payload, &RunControl::default())
+}
+
+/// [`answer_question`] whose optimization (without a response in the request) `control` can cancel.
+pub fn answer_question_with(
+    payload: &AskRequestPayload,
+    control: &RunControl,
+) -> Result<AskResponsePayload, OptimizerError> {
     let resp: OptimizeResponsePayload = match &payload.response {
         Some(r) => r.clone(),
-        None => run_optimization(&payload.request)?,
+        None => run_optimization_with(&payload.request, control)?,
     };
 
     let q_raw = payload.question.trim();

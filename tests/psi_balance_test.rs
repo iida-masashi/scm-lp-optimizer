@@ -94,3 +94,28 @@ fn backlog_is_carried_and_cleared() {
     assert_eq!(rs.iter().map(|r| r.ending_inv).collect::<Vec<_>>(), vec![0.0, 0.0, 0.0, 0.0]);
     assert_balanced(&resp, true);
 }
+
+/// A week that ends with stock is not short: `shortage_qty` is the shortage of the returned plan,
+/// also when the solver's solution went short in another week (kept in `lp_shortage_qty`).
+#[test]
+fn shortage_is_that_of_the_returned_plan() {
+    let scenarios: Value = serde_json::from_str(include_str!("../src/bin/examples.json")).unwrap();
+    let mut moved = 0;
+    for (name, scenario) in scenarios.as_object().unwrap() {
+        for legacy in [false, true] {
+            let mut v = scenario.clone();
+            v["config"]["legacy_openscm_parity"] = json!(legacy);
+            let resp = run(v);
+            for r in &resp.sku_psi_details {
+                assert!(r.shortage_qty == 0.0 || r.ending_inv == 0.0, "{name}: {r:?}");
+                moved += usize::from(r.lp_shortage_qty > 0.0 && r.shortage_qty == 0.0);
+            }
+            for d in resp.root_causes.iter().filter(|d| d.issue_type == "shortage") {
+                assert!(d.shortage_qty > 0.0);
+            }
+        }
+    }
+    assert!(moved > 0, "the scenarios contain a shortage that moved to another week");
+    let resp = run(scenarios["shortage_bottleneck"].clone());
+    assert_eq!(resp.sku_psi_details.iter().map(|r| r.shortage_qty).sum::<f64>(), 40.0);
+}

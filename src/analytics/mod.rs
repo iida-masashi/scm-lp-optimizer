@@ -2,16 +2,26 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use crate::lp_model::{var_idx, FormulatedLp, LpModel, SLOT_U};
+use crate::lp_model::objective::unit_costs;
+use crate::lp_model::freeze::receipt_is_fixed;
+use crate::lp_model::{var_idx, FormulatedLp, LpModel, SLOT_I, SLOT_U};
 use crate::postprocess::{bom_out_qty, split_by_weight, transport_out_qty, Lanes, PairWeekKey, RequestLookup};
 use crate::schema::{
-    Bottleneck, LineSkuBreakdown, LineUtilizationRow, OptimizeRequestPayload, SkuPsiDetailRow,
-    TransportFlowRow, TransportRouteRow,
+    Bottleneck, ExpiredStock, LineSkuBreakdown, LineUtilizationRow, OptimizeRequestPayload, SkuPsiDetailRow,
+    SubstitutionFlowRow, TransportFlowRow, TransportRouteRow,
 };
 
+mod costs;
+mod demand;
+mod deviations;
 mod diagnosis;
+mod logistics;
 
+pub use costs::compute_cost_summary;
+pub use demand::{demand_fulfillment, SegmentWeek};
+pub use deviations::compute_capacity_deviations;
 pub use diagnosis::compute_root_causes;
+pub use logistics::{handling_loads, sourcing_shares, vehicle_usage};
 
 fn round2(val: f64) -> f64 {
     (val * 100.0).round() / 100.0
@@ -115,10 +125,8 @@ fn line_week_row(
     for &p in pairs {
         let qty = *prod_raw.get(&(p, t)).unwrap_or(&0);
         let sku = model.all_pairs[p].sku.clone();
-        let sk = (loc.to_string(), sku.clone());
-        let hrs = if let Some(rate_info) = model.lookups.sku_production_rate.get(&sk) {
-            let denom = (rate_info.rate_per_hour * rate_info.yield_rate).max(1e-9);
-            (qty as f64) / denom
+        let hrs = if let Some(hours) = model.hours_per_unit(p, t) {
+            (qty as f64) * hours
         } else if max_cap_qty > 0.0 && avail_hours > 0.0 {
             (qty as f64) * (avail_hours / max_cap_qty)
         } else {
@@ -193,23 +201,23 @@ pub fn compute_transport_flows(
     req: &OptimizeRequestPayload,
 ) -> Vec<TransportFlowRow> {
     let mut flows = Vec::new();
-    let mut dst_routes: HashMap<(String, String), Vec<&TransportRouteRow>> = HashMap::new();
-    for r in &req.transport_routes {
-        dst_routes.entry((r.to_location.clone(), r.sku.clone())).or_default().push(r);
+    let mut dst_routes: HashMap<(String, String), Vec<(usize, &TransportRouteRow)>> = HashMap::new();
+    for (i, r) in req.transport_routes.iter().enumerate() {
+        dst_routes.entry((r.to_location.clone(), r.sku.clone())).or_default().push((i, r));
     }
 
     for (p, pair) in model.all_pairs.iter().enumerate() {
         let Some(routes) = dst_routes.get(&(pair.location.clone(), pair.sku.clone())) else {
             continue;
         };
-        let weights: Vec<RouteWeight> = routes.iter().map(|r| route_weight(model, lp, p, r)).collect();
+        let weights: Vec<RouteWeight> = routes.iter().map(|&(i, _)| route_weight(model, lp, p, i)).collect();
 
         for (t, arrival_w) in model.weeks.iter().enumerate() {
-            let qtys: Vec<i64> = if lanes.dynamic_dsts.contains(&p) {
-                // Dynamic sourcing: the per-lane shipments after rounding and clipping.
+            let qtys: Vec<i64> = if lanes.lane_dsts.contains(&p) {
+                // Planned per route: the per-lane shipments after rounding and clipping.
                 routes
                     .iter()
-                    .map(|r| route_edge(model, p, r).and_then(|e| lanes.lane_qty(e, t)).unwrap_or(0))
+                    .map(|&(i, _)| model.edge_index.of_route(i).and_then(|e| lanes.lane_qty(e, t)).unwrap_or(0))
                     .collect()
             } else {
                 let total = *ship_out.get(&(p, t)).unwrap_or(&0);
@@ -217,8 +225,9 @@ pub fn compute_transport_flows(
                 split_by_weight(total, &w)
             };
 
-            for (r, route_qty) in routes.iter().zip(qtys) {
-                let lt = r.transport_lt.unwrap_or(0).max(0);
+            for (&(i, r), route_qty) in routes.iter().zip(qtys) {
+                let lt = model.edge_index.of_route(i)
+                    .map_or(r.transport_lt.unwrap_or(0).max(0), |e| t as i64 - model.ship_start(e, t));
                 let ship_w = if (t as i64) >= lt {
                     model.weeks[(t as i64 - lt) as usize].clone()
                 } else {
@@ -260,35 +269,55 @@ impl RouteWeight {
     }
 }
 
-/// Index in `transport_edges` of route `r` into destination `dst_p`, if it is an edge.
-fn route_edge(model: &LpModel, dst_p: usize, r: &TransportRouteRow) -> Option<usize> {
-    let &src_p = model.pair_idx_map.get(&(r.from_location.clone(), r.sku.clone()))?;
-    let lt = r.transport_lt.unwrap_or(0);
-    model
-        .transport_edges
-        .iter()
-        .position(|&(s, d, l, _)| s == src_p && d == dst_p && l == lt)
-}
-
-/// Share of the destination's arrivals route `r` carries when lanes are not tracked: the LP flow
+/// Share of the destination's arrivals a route carries when lanes are not tracked: the LP flow
 /// under dynamic sourcing (legacy mode), else the route multiplier.
-fn route_weight(model: &LpModel, lp: &FormulatedLp, dst_p: usize, r: &TransportRouteRow) -> RouteWeight {
-    let Some(&src_p) = model.pair_idx_map.get(&(r.from_location.clone(), r.sku.clone())) else {
+fn route_weight(model: &LpModel, lp: &FormulatedLp, dst_p: usize, route: usize) -> RouteWeight {
+    let Some(e) = model.edge_index.of_route(route) else {
         return RouteWeight::Fixed(0.0);
     };
-    let lt = r.transport_lt.unwrap_or(0);
     let is_dynamic = model.dynamic_transport_edges.iter().any(|e| e.1 == dst_p);
-    if let (true, Some(tr_base)) = (is_dynamic, lp.tr_base) {
-        if let Some(e_idx) = route_edge(model, dst_p, r) {
-            return RouteWeight::Flow { base: tr_base + e_idx * model.t_len };
+    match lp.tr_base {
+        Some(tr_base) if is_dynamic => RouteWeight::Flow { base: tr_base + e * model.t_len },
+        _ => RouteWeight::Fixed(model.edge_routes[e].mult),
+    }
+}
+
+/// What cells that are planned draw on supplier `p` in week `t`.
+fn scope_draws(
+    model: &LpModel,
+    prod_raw: &HashMap<PairWeekKey, i64>,
+    ship_out: &HashMap<PairWeekKey, i64>,
+    lanes: &Lanes,
+    p: usize,
+    t: usize,
+) -> f64 {
+    let made: HashMap<PairWeekKey, i64> =
+        prod_raw.iter().filter(|(cell, _)| !model.protected_p.contains(cell)).map(|(&cell, &q)| (cell, q)).collect();
+    let shipped: f64 = lanes
+        .legs(model, p, t)
+        .iter()
+        .filter(|leg| !receipt_is_fixed(model, leg.dst, leg.td))
+        .map(|leg| lanes.qty(leg, ship_out))
+        .sum();
+    bom_out_qty(model, &made, p, t) + shipped
+}
+
+/// The rows of `substitution_flows`.
+pub fn substitution_flows(model: &LpModel, flows: &[Vec<f64>]) -> Vec<SubstitutionFlowRow> {
+    let mut out = Vec::new();
+    for (e, f) in model.substitution.edges.iter().zip(flows) {
+        for (t, &q) in f.iter().enumerate().filter(|(_, &q)| round2(q) > 0.0) {
+            out.push(SubstitutionFlowRow {
+                location: model.all_pairs[e.demand].location.clone(),
+                week_start: model.weeks[t].clone(),
+                demand_sku: model.all_pairs[e.demand].sku.clone(),
+                demand_qty: round2(q),
+                used_sku: model.all_pairs[e.used].sku.clone(),
+                used_qty: round2(e.ratio * q),
+            });
         }
     }
-    let mult = model
-        .transport_consumers
-        .get(&src_p)
-        .and_then(|edges| edges.iter().find(|&&(d, l, _)| d == dst_p && l == lt))
-        .map_or(0.0, |&(_, _, m)| m);
-    RouteWeight::Fixed(mult)
+    out
 }
 
 /// Compute SKU-level weekly PSI (Opening Inv, Production, Transport In, Procurement In,
@@ -303,6 +332,25 @@ pub fn compute_sku_psi_details(
     model: &LpModel,
     req: &OptimizeRequestPayload,
 ) -> Vec<SkuPsiDetailRow> {
+    compute_psi_and_segments(prod_raw, replen_out, release_out, ship_out, lanes, x, None, &[], model, req).0
+}
+
+/// [`compute_sku_psi_details`] plus what each demand segment gets.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_psi_and_segments(
+    prod_raw: &HashMap<PairWeekKey, i64>,
+    replen_out: &HashMap<PairWeekKey, i64>,
+    release_out: &HashMap<PairWeekKey, i64>,
+    ship_out: &HashMap<PairWeekKey, i64>,
+    lanes: &Lanes,
+    x: &[f64],
+    lp: Option<&FormulatedLp>,
+    substitution: &[Vec<f64>],
+    model: &LpModel,
+    req: &OptimizeRequestPayload,
+) -> (Vec<SkuPsiDetailRow>, Vec<SegmentWeek>) {
+    let k = unit_costs(model, &req.config);
+    let mut segments = Vec::new();
     let t_len = model.t_len;
     let mut rows = Vec::with_capacity(model.n * t_len);
 
@@ -314,6 +362,9 @@ pub fn compute_sku_psi_details(
         let mut opening_inv = *model.lookups.init_inv_map.get(&key).unwrap_or(&0.0);
         let is_backorder = model.backorder_pairs.contains(&p);
         let mut backlog_in = 0.0;
+        let shelf_life = model.shelf_life.get(&p);
+        let mut receipts: Vec<f64> = Vec::with_capacity(t_len);
+        let mut open_demand = demand::OpenDemand::new(model, &req.config, &k, p);
 
         for (t, w) in model.weeks.iter().enumerate() {
             let prod_qty = *prod_raw.get(&(p, t)).unwrap_or(&0);
@@ -333,7 +384,7 @@ pub fn compute_sku_psi_details(
                 .map(|r| r[p][t])
                 .unwrap_or(0.0);
 
-            let expired = model.projected_expiries.as_ref().map_or(0.0, |e| e[p][t]);
+            let mut expired = model.projected_expiries.as_ref().map_or(0.0, |e| e[p][t]);
             let sales_qty = model.fact(p, t).map(|f| f.sales_qty).unwrap_or(0.0);
             let bom_demand = bom_out_qty(model, prod_raw, p, t);
             let transport_out = transport_out_qty(model, lanes, ship_out, p, t);
@@ -345,27 +396,79 @@ pub fn compute_sku_psi_details(
 
             // Same balance as the LP row: expiries leave stock, and a backorder SKU must also serve
             // the backlog carried in; what stays unmet is carried on (backorder) or lost.
-            let total_supply =
-                opening_inv + (prod_qty as f64) + (total_replen as f64) + sr_qty - expired;
-            let total_demand = sales_qty + bom_demand + transport_out + backlog_in;
-            let net_balance = total_supply - total_demand;
+            receipts.push((prod_qty as f64) + (total_replen as f64) + sr_qty);
+            let (mut covered, mut used_for_others) = (0.0, 0.0);
+            for (e, f) in model.substitution.edges.iter().zip(substitution) {
+                covered += if e.demand == p { f[t] } else { 0.0 };
+                used_for_others += if e.used == p { e.ratio * f[t] } else { 0.0 };
+            }
+            let external = if model.freeze.unlimited.contains(&p) {
+                scope_draws(model, prod_raw, ship_out, lanes, p, t)
+            } else {
+                0.0
+            };
+            let total_supply = opening_inv + receipts[t] - expired + covered + external;
+            let total_demand = sales_qty + bom_demand + transport_out + backlog_in + used_for_others;
+            let mut net_balance = total_supply - total_demand;
+            // Of what is missing, sales demand can only be short by itself; the rest is the uncovered need
+            // of fixed orders.
+            let need = model.freeze.need.get(p).map_or(0.0, |n| n[t]);
+            let uncovered = if need > 0.0 && net_balance < 0.0 {
+                let missing = -net_balance;
+                let solver = lp.and_then(|lp| lp.soft.uncovered.get(&(p, t))).map_or(0.0, |&c| model.plan_value(x[c]));
+                solver.max(missing - sales_qty - backlog_in).min(missing).min(need)
+            } else {
+                0.0
+            };
+            net_balance += uncovered;
 
-            let (ending_inv, shortage_qty) = if net_balance >= 0.0 {
+            // With demand classes the solver may leave a less important demand open to keep stock for a
+            // more important one later; the plan keeps that stock too.
+            let lp_lost: f64 =
+                lp.and_then(|lp| lp.soft.lost.get(&(p, t))).into_iter().flatten().map(|&col| x[col].max(0.0)).sum();
+            let handling_limited =
+                model.handling.iter().any(|h| h.cap[t].is_some() && h.pairs.iter().any(|x| x.0 == p));
+            let withheld = if handling_limited {
+                // The solver's deliveries are what the location can handle.
+                let open = x[var_idx(p, t, SLOT_U, t_len)].max(0.0) + lp_lost;
+                model.plan_value(open - (-net_balance).max(0.0))
+            } else if open_demand.is_some() {
+                let lp = |slot| x[var_idx(p, t, slot, t_len)];
+                let held = model.plan_value(lp(SLOT_I) - net_balance.max(0.0));
+                held.min(model.plan_value(lp(SLOT_U) + lp_lost - (-net_balance).max(0.0)))
+            } else {
+                0.0
+            };
+            let (mut ending_inv, mut shortage_qty) = if withheld > 0.0 {
+                (round2(net_balance.max(0.0) + withheld), round2((-net_balance).max(0.0) + withheld))
+            } else if net_balance >= 0.0 {
                 (round2(net_balance), 0.0)
             } else {
                 (0.0, round2(-net_balance))
             };
+            let mut over_age = shelf_life.map_or(0.0, |s| round2(s.too_old(t, ending_inv, &receipts)));
+            if req.config.expired_stock == ExpiredStock::Dispose {
+                expired += over_age;
+                ending_inv = round2(ending_inv - over_age);
+                over_age = 0.0;
+            }
+            let mut lost_qty = 0.0;
+            if let Some(d) = &mut open_demand {
+                let (open, lost) = d.serve(t, shortage_qty, &mut segments);
+                if is_backorder {
+                    (shortage_qty, lost_qty) = (round2(open), round2(lost));
+                }
+            }
             let backlog_out = if is_backorder { shortage_qty } else { 0.0 };
 
             let lp_shortage = {
-                let u_val = x[var_idx(p, t, SLOT_U, t_len)];
+                let u_val = x[var_idx(p, t, SLOT_U, t_len)] + lp_lost;
                 if u_val > 1e-5 {
                     round2(u_val)
                 } else {
                     0.0
                 }
             };
-            let effective_shortage = shortage_qty.max(lp_shortage);
 
             let ss_target = round2(model.target_inv[p][t]);
             let ss_deficit = if ss_target > ending_inv {
@@ -386,15 +489,22 @@ pub fn compute_sku_psi_details(
                 order_release_qty: order_release,
                 scheduled_receipt_qty: round2(sr_qty),
                 expired_qty: round2(expired),
+                over_age_qty: over_age,
+                substituted_qty: round2(covered),
+                substitute_out_qty: round2(used_for_others),
+                uncovered_fixed_qty: round2(uncovered),
+                external_supply_qty: round2(external),
                 sales_demand_qty: round2(sales_qty),
                 bom_demand_qty: round2(bom_demand),
                 transport_out_qty: round2(transport_out),
                 ending_inv,
                 safety_stock_target: ss_target,
                 safety_stock_deficit: ss_deficit,
-                shortage_qty: effective_shortage,
+                excess_inventory_qty: model.soft.max_inventory.get(&p).map_or(0.0, |m| round2((ending_inv - m.max).max(0.0))),
+                shortage_qty,
                 lp_shortage_qty: lp_shortage,
                 backlog_qty: backlog_out,
+                lost_qty,
                 can_produce: pair.can_produce,
                 can_replenish: pair.can_replenish,
                 can_procure: pair.can_procure,
@@ -406,5 +516,5 @@ pub fn compute_sku_psi_details(
         }
     }
 
-    rows
+    (rows, segments)
 }

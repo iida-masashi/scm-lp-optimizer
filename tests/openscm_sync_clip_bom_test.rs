@@ -37,6 +37,7 @@ fn line(loc: &str, id: &str, cap: f64) -> ProductionLineRow {
         line_id: id.to_string(),
         max_capacity: cap,
         available_hours_per_week: None,
+        ..Default::default()
     }
 }
 
@@ -52,6 +53,7 @@ fn bom(loc: &str, parent: &str, child: &str, qty: f64, line_id: &str) -> BomRow 
         scrap_rate: None,
         valid_from: None,
         valid_to: None,
+        ..Default::default()
     }
 }
 
@@ -118,6 +120,7 @@ fn bom_validity_window_selects_component_by_parent_start_week() {
         scrap_rate: None,
         valid_from: vf.map(|s| s.to_string()),
         valid_to: vt.map(|s| s.to_string()),
+        ..Default::default()
     };
     req.bom = vec![mk("RAW_A", None, Some("2026-01-12")), mk("RAW_B", Some("2026-01-19"), None)];
     req.item_locations = ["RAW_A", "RAW_B"]
@@ -155,6 +158,7 @@ fn firmed_shipment_survives_supply_clip_and_matches_transport_flows() {
         transport_cost_per_unit: Some(1.0),
         min_shipping_qty: None,
         shipping_lot_size: Some(10),
+        max_shipping_qty: None,
         quota_pct: None,
     }];
     let resp = run_optimization(&req).unwrap();

@@ -13,8 +13,44 @@
   "ss_penalty_cost_ratio": 1.0,
   "terminal_inventory_value_ratio": 0.95,
   "dynamic_sourcing": false,
+  "undefined_source_quota": "ignore",
+  "demand_priority": "cost",
+  "expired_stock": "dispose",
+  "plan_mode": "network",
+  "deployment_rule": "cost",
   "solver": "lp",
   "milp_time_limit_secs": 60.0,
   "milp_relative_gap": 0.005,
-  "legacy_openscm_parity": false
+  "legacy_openscm_parity": false,
+  "cost_weights": {
+    "production": 1.0,
+    "setup": 1.0,
+    "procurement": 1.0,
+    "transport": 1.0,
+    "holding": 1.0,
+    "shortage": 1.0,
+    "backlog": 1.0,
+    "safety_stock": 1.0
+  },
+  "constraints": {
+    "production_capacity": true,
+    "storage_capacity": true,
+    "procurement_capacity": true,
+    "capacity_overrides": true,
+    "lot_sizes": true,
+    "shelf_life": true,
+    "transport_capacity": true,
+    "quantity_limits": true,
+    "calendar": true,
+    "handling_capacity": true
+  },
+  "holding_cost_basis": "ending",
+  "safety_stock_basis": "quantity",
+  "discrete_weeks": {
+    "production_lots": null,
+    "setups": null,
+    "shipping": null,
+    "procurement": null
+  },
+  "highs_threads": 1
 }

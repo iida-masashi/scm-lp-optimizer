@@ -1,5 +1,5 @@
 use crate::schema::{
-    BomRow, CapacityOverrideRow, InitInventoryRow, ItemLocationRow, LineEligibilityRow,
+    BomRow, CapacityOverrideRow, ConstraintSwitches, InitInventoryRow, ItemLocationRow, LineEligibilityRow,
     LocationRow, ProductionLineRow, TransportRouteRow, UomFactorRow,
 };
 use std::collections::{HashMap, HashSet};
@@ -20,7 +20,11 @@ pub struct EnrichedBomRow {
     pub parent_sku: String,
     pub child_sku: String,
     pub quantity: f64,
+    pub fixed_quantity: f64,
     pub scrap_rate: f64,
+    /// Production rate and yield, if the row has valid ones.
+    pub rate_per_hour: Option<f64>,
+    pub yield_rate: Option<f64>,
     pub line_id: Option<String>,
     pub valid_from: Option<String>,
     pub valid_to: Option<String>,
@@ -73,6 +77,19 @@ pub struct MasterLookups {
     pub selling_cost_map: HashMap<LocSku, f64>,
     pub variable_cost_map: HashMap<LocSku, f64>,
     pub terminal_value_map: HashMap<LocSku, f64>,
+    /// `item_locations.shortage_penalty` (empty in profit maximization).
+    pub shortage_penalty_map: HashMap<LocSku, f64>,
+}
+
+impl MasterLookups {
+    /// `(to_location, sku)` -> its rows of `transport_list` with their positions.
+    pub fn routes_by_destination(&self) -> HashMap<(&str, &str), Vec<(usize, &TransportRouteRow)>> {
+        let mut out: HashMap<_, Vec<_>> = HashMap::new();
+        for (i, r) in self.transport_list.iter().enumerate() {
+            out.entry((r.to_location.as_str(), r.sku.as_str())).or_default().push((i, r));
+        }
+        out
+    }
 }
 
 /// Parent process yield as a fraction in (0, 1]. None / <=0 / >1 read as 1.0.
@@ -107,6 +124,17 @@ pub fn apply_lot_sizing(qty_f64: f64, moq: i64, lot_size: i64) -> i64 {
     } else {
         ((qty - tol).ceil().max(1.0)) as i64
     }
+}
+
+/// `max(0, raw)` rounded down to whole lots (`slack` absorbs noise below a whole unit); a
+/// remainder below the MOQ becomes 0.
+pub(crate) fn round_down_to_lot(raw: f64, moq: i64, lot: i64, slack: f64) -> i64 {
+    let lot = lot.max(1);
+    let mut keep = (((raw.max(0.0) + slack).floor() as i64) / lot) * lot;
+    if keep > 0 && keep < moq {
+        keep = 0;
+    }
+    keep
 }
 
 /// Standard MRP consume-at-destination model (`planning_helpers.resolve_bom_source_location`).
@@ -172,7 +200,10 @@ pub fn build_master_lookups(
             parent_sku: r.parent_sku.clone(),
             child_sku: r.child_sku.clone(),
             quantity: r.quantity,
+            fixed_quantity: r.fixed_quantity.unwrap_or(0.0),
             scrap_rate: normalize_scrap_rate(r.scrap_rate),
+            rate_per_hour: r.rate_per_hour.filter(|&v| v > 0.0),
+            yield_rate: r.yield_rate.filter(|&v| v > 0.0 && v <= 1.0),
             line_id: r.line_id.clone(),
             valid_from: r.valid_from.clone(),
             valid_to: r.valid_to.clone(),
@@ -272,6 +303,9 @@ pub fn build_master_lookups(
         if let Some(tv) = r.terminal_inventory_value {
             lookups.terminal_value_map.insert(key.clone(), tv);
         }
+        if let Some(sp) = r.shortage_penalty {
+            lookups.shortage_penalty_map.insert(key.clone(), sp);
+        }
         if let Some(proc_cost) = r.procurement_unit_cost {
             lookups.procurement_cost_map.insert(key, proc_cost);
         }
@@ -345,6 +379,35 @@ pub fn apply_profit_masters(lookups: &mut MasterLookups) {
         let selling = lookups.selling_cost_map.get(k).copied().unwrap_or(0.0);
         let cost = lookups.cost_map.get(k).copied().unwrap_or(0.0);
         lookups.margin_map.insert(k.clone(), price - selling - cost);
+    }
+}
+
+/// Cost minimization only: an item's `shortage_penalty` takes the place of its price in the clip
+/// priority, so rounding cuts the items with a low penalty first.
+pub fn apply_shortage_penalties(lookups: &mut MasterLookups) {
+    for (k, penalty) in &lookups.shortage_penalty_map {
+        let cost = lookups.cost_map.get(k).copied().unwrap_or(0.0);
+        lookups.margin_map.insert(k.clone(), penalty - cost);
+    }
+}
+
+/// Empty the masters behind the constraints that are switched off. Production capacity stays (its
+/// utilization is still reported) and is skipped where it would bind; see [`ConstraintSwitches`].
+pub fn drop_disabled_constraints(lookups: &mut MasterLookups, on: &ConstraintSwitches) {
+    if !on.storage_capacity {
+        lookups.storage_capacity_map.clear();
+    }
+    if !on.procurement_capacity {
+        lookups.procurement_capacity_map.clear();
+    }
+    if !on.lot_sizes {
+        lookups.production_lot_map.clear();
+        lookups.procurement_lot_map.clear();
+        lookups.shipping_lot_map.clear();
+        for r in &mut lookups.transport_list {
+            r.min_shipping_qty = None;
+            r.shipping_lot_size = None;
+        }
     }
 }
 
