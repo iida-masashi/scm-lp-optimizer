@@ -5,6 +5,9 @@
 //! items near those of the group are planned in fractions, the others stay as planned, and the model ends a
 //! week after the window with the stock that the plan has there. After each window, all items and the next
 //! weeks are planned anew around the decisions. Stages that do not affect each other run at the same time.
+//!
+//! With `improve`, the time left goes to deciding the whole numbers of a few items and weeks again, with all
+//! others kept, for as long as that makes the plan cheaper (fix-and-optimize).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Range;
@@ -29,6 +32,11 @@ const WEEKS_REPLANNED: usize = 4;
 const INACCURACY: f64 = 1e-3;
 /// A stage stopped by its time limit further than this from its bound is halved and solved again.
 const POOR_GAP: f64 = 0.3;
+/// Whole numbers decided again at a time (`improve`), and the time for it.
+const IMPROVED: usize = 80;
+const IMPROVE_SECS: f64 = 2.0;
+/// Least share of the costs that an improvement saves.
+const IMPROVEMENT: f64 = 1e-6;
 
 fn count_cols(groups: &[Vec<usize>]) -> usize {
     groups.iter().map(Vec::len).sum()
@@ -56,8 +64,9 @@ impl Stage {
     }
 }
 
-/// The stages of the window over `weeks`: items that share a limit together, as far as they fit.
-fn stages(lp: &FormulatedLp, integer_cols: &[usize], links: &Links, weeks: &Range<usize>) -> VecDeque<Stage> {
+/// The stages of the window over `weeks`: items that share a limit together, as far as they fit into
+/// `size` whole numbers.
+fn stages(lp: &FormulatedLp, integer_cols: &[usize], links: &Links, weeks: &Range<usize>, size: usize) -> VecDeque<Stage> {
     let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (&j, &(_, group)) in integer_cols.iter().zip(&lp.integer_cells).filter(|(_, c)| weeks.contains(&c.0)) {
         groups.entry(group).or_default().push(j);
@@ -74,7 +83,7 @@ fn stages(lp: &FormulatedLp, integer_cols: &[usize], links: &Links, weeks: &Rang
     for groups in by_limit.into_values() {
         let mut stage: Vec<Vec<usize>> = Vec::new();
         for group in groups {
-            if !stage.is_empty() && count_cols(&stage) + group.len() > STAGE {
+            if !stage.is_empty() && count_cols(&stage) + group.len() > size {
                 out.push_back(Stage { groups: std::mem::take(&mut stage), whole_model: false });
             }
             stage.push(group);
@@ -323,14 +332,14 @@ pub fn solve(
 
     let count = (weeks - windows.window_weeks).div_ceil(windows.step()) + 1;
     let window = |k: usize| k * windows.step()..if k + 1 == count { weeks } else { k * windows.step() + windows.window_weeks };
-    let mut later: usize = (0..count).map(|k| stages(lp, integer_cols, &links, &window(k)).len()).sum();
+    let mut later: usize = (0..count).map(|k| stages(lp, integer_cols, &links, &window(k), STAGE).len()).sum();
     for k in 0..count {
         let Range { start, end } = window(k);
         let from = start.saturating_sub(WEEKS_BEFORE);
         let after = |weeks_after: usize| if end == weeks { usize::MAX } else { end + weeks_after };
         // Weeks that the next window covers again stay open.
         let kept = if end == weeks { weeks } else { start + windows.step() };
-        let mut open = stages(lp, integer_cols, &links, &(start..end));
+        let mut open = stages(lp, integer_cols, &links, &(start..end), STAGE);
         later -= open.len();
         let mut at_once = threads;
         while !open.is_empty() {
@@ -415,6 +424,9 @@ pub fn solve(
         _ if replan(&mut plan, &decided, 0, usize::MAX).is_err() => return Ok(None),
         _ => {}
     }
+    if windows.improve {
+        improve(lp, integer_cols, &links, windows.window_weeks, weeks, &decided, threads, control, &left, &mut plan)?;
+    }
 
     let total = cost(&plan);
     let gap = (total - bound).max(0.0) / total.abs().max(1e-9);
@@ -425,4 +437,82 @@ pub fn solve(
     };
     let bottlenecks = binding_rows(lp, &plan);
     Ok(Some(SolveResult { x: plan, bottlenecks, status: status.to_string(), time_limit_reached, mip_gap: Some(gap) }))
+}
+
+/// Decide the whole numbers of a stage of `plan` again, with all others kept, as long as costs fall and time is
+/// left. Several stages are tried at the same time; the best is taken, the others follow from there.
+#[allow(clippy::too_many_arguments)]
+fn improve(
+    lp: &FormulatedLp,
+    integer_cols: &[usize],
+    links: &Links,
+    window: usize,
+    weeks: usize,
+    decided: &[bool],
+    threads: usize,
+    control: &RunControl,
+    left: &(impl Fn() -> f64 + Sync),
+    plan: &mut Vec<f64>,
+) -> Result<(), OptimizerError> {
+    let cost = |x: &[f64]| -> f64 { lp.c.iter().zip(x).map(|(c, v)| c * v).sum() };
+    let least = IMPROVEMENT * cost(plan).abs().max(1.0);
+    // Every other pass begins half a window later, so that its windows reach over the borders of the last.
+    let pass = |shift: usize| -> VecDeque<Stage> {
+        let starts = std::iter::once(0).filter(|_| shift > 0).chain((shift..weeks).step_by(window));
+        starts.flat_map(|a| stages(lp, integer_cols, links, &(a..if a < shift { shift } else { a + window }), IMPROVED)).collect()
+    };
+    let shifts = [0, window / 2];
+    let mut open: VecDeque<Stage> = VecDeque::new();
+    let (mut passes, mut in_vain, mut all) = (0, 0, 0);
+    while left() > 0.0 {
+        control.check()?;
+        if open.is_empty() {
+            // Neither kind of pass has found anything.
+            if passes >= 2 && in_vain >= all {
+                break;
+            }
+            open = pass(shifts[passes % 2]);
+            all = pass(shifts[0]).len() + pass(shifts[1]).len();
+            passes += 1;
+        }
+        let batch: Vec<Stage> = open.drain(..threads.min(open.len())).collect();
+        let try_stage = |stage: &Stage| -> Result<Option<Vec<f64>>, OptimizerError> {
+            let whole = stage.whole();
+            let mut decided = decided.to_vec();
+            whole.iter().for_each(|&j| decided[j] = false);
+            let s = stage_lp(lp, integer_cols, &whole, &decided, 0..usize::MAX, None, plan);
+            let mut run = HighsRun::new(&s.lp, &s.integer_cols, false, 0.0, 1, control.cancel_flag())?;
+            let mut x: Vec<f64> = s.cols.iter().map(|&j| plan[j]).collect();
+            x.resize(s.lp.num_vars, 0.0);
+            run.start_from(x);
+            match run.solve(&s.lp, IMPROVE_SECS.min(left())) {
+                Ok(r) => {
+                    let mut new = plan.clone();
+                    s.cols.iter().zip(&r.x).for_each(|(&j, &v)| new[j] = v);
+                    Ok(Some(new))
+                }
+                Err(OptimizerError::Cancelled) => Err(OptimizerError::Cancelled),
+                Err(_) => Ok(None),
+            }
+        };
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let runs: Vec<_> = batch.iter().map(|stage| scope.spawn(|| try_stage(stage))).collect();
+            runs.into_iter().map(|run| run.join().expect("a stage panicked")).collect()
+        });
+        let before = cost(plan);
+        let mut better: Vec<(f64, Vec<f64>, Stage)> = Vec::new();
+        for (stage, result) in batch.into_iter().zip(results) {
+            match result?.map(|x| (cost(&x), x)) {
+                Some((c, x)) if c < before - least => better.push((c, x, stage)),
+                _ => in_vain += 1,
+            }
+        }
+        better.sort_by(|a, b| b.0.total_cmp(&a.0));
+        if let Some((_, best, _)) = better.pop() {
+            *plan = best;
+            in_vain = 0;
+        }
+        better.into_iter().for_each(|(_, _, stage)| open.push_front(stage));
+    }
+    Ok(())
 }

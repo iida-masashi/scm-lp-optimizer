@@ -155,7 +155,7 @@ fn main() {
                 v["config"]["highs_threads"] = json!(threads);
             }
             if let Some(weeks) = number("window") {
-                v["config"]["time_decomposition"] = json!({"window_weeks": weeks, "fixed_weeks": number("fixed")});
+                v["config"]["time_decomposition"] = json!({"window_weeks": weeks, "fixed_weeks": number("fixed"), "improve": number("improve").is_some_and(|n| n > 0)});
             }
             if let Some(file) = options.get("save") {
                 std::fs::write(file, v.to_string()).unwrap();

@@ -15,6 +15,7 @@ cargo run --release --example benchmark -- --items 60 --plants 3 --dcs 6 --weeks
 | `--solver` | `lp`、`highs`、`milp`（カンマ区切り） |
 | `--classes N` | 需要区分を N 個にし、優先順位（`demand_priority: strict`）で計画する |
 | `--window N` `--fixed N` | `milp` を期間ごとに分けて解く（`time_decomposition`） |
+| `--improve 1` | 分けて解いた後、残り時間で計画を改善する（`time_decomposition.improve`） |
 | `--threads N` | `highs_threads` |
 | `--seconds N` | `milp` と `highs` の制限時間（既定60秒） |
 | `--save FILE` | 計算せずに入力JSONを書き出す |
@@ -59,7 +60,7 @@ cargo run --release --example benchmark -- --items 60 --plants 3 --dcs 6 --weeks
 
 `all` は `highs_threads: 1` だと、95品目拠点×20週を20秒で解けませんでした。
 
-small のように一度に解ける規模では、分けずに解く方が良い計画になります。
+small のように一度に解ける規模では、分解だけだと分けずに解くより費用が少し高くなります。`improve: true` を付けると、分けずに解くより安くなります（[高速化の手法と効果](speedup_techniques.md)）。
 
 medium では `highs_threads` を2以上にしてください。`1` では400秒で最後まで解けず、一度に解いた場合と同じ計画（費用 127,915,767）になりました。
 
