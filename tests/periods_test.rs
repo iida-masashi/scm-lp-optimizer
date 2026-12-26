@@ -119,6 +119,19 @@ fn nothing_is_made_in_weeks_without_a_valid_bom_row() {
 }
 
 #[test]
+fn blank_bom_dates_set_no_limit() {
+    for solver in all_solvers() {
+        let mut v = chain(solver, 50.0);
+        let undated = run(&v);
+        v["bom"][0]["valid_from"] = json!("");
+        v["bom"][0]["valid_to"] = json!(" ");
+        let r = run(&v);
+        assert_eq!(of(&r, "P", "M", |d| d.bom_demand_qty), [100.0; 6], "{solver}");
+        assert_eq!(r.sku_psi_details, undated.sku_psi_details, "{solver}");
+    }
+}
+
+#[test]
 fn the_start_week_decides_which_rate_applies() {
     for solver in all_solvers() {
         let mut v = chain(solver, 300.0);
