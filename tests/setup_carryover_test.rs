@@ -42,7 +42,7 @@ fn solvers_without_setups_warn_and_wrong_input_is_rejected() {
 #[cfg(feature = "highs")]
 mod milp {
     use super::*;
-    use common::{brief, run, weekly, W};
+    use common::{brief, for_seeds, run, weekly, W};
     use scm_lp_optimizer::schema::{CostBreakdown, OptimizeResponsePayload};
     use std::collections::HashMap;
 
@@ -358,8 +358,8 @@ mod milp {
     /// Hours, yields, overtime, material with a fixed share, and firm quantities together.
     #[test]
     fn random_plans_match_the_solver() {
-        let (mut firm_runs, mut overtime) = (0, 0);
-        for seed in 0..40u64 {
+        let counts = for_seeds(40, |seed| {
+            let (mut firm_runs, mut overtime) = (0, 0);
             let mut x = seed * 104729 + 11;
             let mut below = |n: u64| {
                 x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -421,7 +421,9 @@ mod milp {
                 relaxed.line_utilizations.iter_mut().for_each(|u| u.max_capacity_quantity = f64::INFINITY);
                 check_line(&v, &relaxed, &rules, 5);
             }
-        }
+            (firm_runs, overtime)
+        });
+        let (firm_runs, overtime) = counts.into_iter().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
         assert!(firm_runs > 0 && overtime > 0, "{firm_runs} {overtime}");
     }
 
@@ -481,8 +483,8 @@ mod milp {
     #[test]
     fn random_plans_cost_as_little_as_the_best_enumerated_one() {
         let cases = std::env::var("CARRYOVER_CASES").ok().and_then(|s| s.parse().ok()).unwrap_or(60u64);
-        let (mut long_runs, mut odd_weeks) = (0, 0);
-        for seed in 0..cases {
+        let counts = for_seeds(cases, |seed| {
+            let (mut long_runs, mut odd_weeks) = (0, 0);
             let mut x = seed * 7919 + 3;
             let mut below = |n: u64| {
                 x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -530,7 +532,9 @@ mod milp {
                 long_runs += (1..4).filter(|&t| q[t] > 0.0 && !s[t]).count();
                 odd_weeks += q.iter().filter(|q| *q % r.3 != 0.0).count();
             }
-        }
+            (long_runs, odd_weeks)
+        });
+        let (long_runs, odd_weeks) = counts.into_iter().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
         assert!(long_runs as u64 > cases / 4 && odd_weeks as u64 > cases / 10, "{long_runs} {odd_weeks}");
     }
 

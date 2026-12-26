@@ -63,3 +63,13 @@ pub fn assert_balanced(resp: &OptimizeResponsePayload, req: &OptimizeRequestPayl
         before = Some(r);
     }
 }
+
+/// `f` of every seed, on four threads, for tests that would otherwise run on alone after all others.
+pub fn for_seeds<T: Send>(seeds: u64, f: impl Fn(u64) -> T + Sync) -> Vec<T> {
+    let f = &f;
+    std::thread::scope(|scope| {
+        let parts: Vec<_> = (0..4).map(|k| scope.spawn(move || (k..seeds).step_by(4).map(f).collect::<Vec<T>>())).collect();
+        // The message of a failed seed is already printed.
+        parts.into_iter().flat_map(|p| p.join().expect("a seed failed")).collect()
+    })
+}

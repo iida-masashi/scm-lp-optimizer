@@ -279,6 +279,9 @@ pub struct TimeDecomposition {
     pub fixed_weeks: Option<usize>,
     #[serde(default)]
     pub replanned_items: ReplannedItems,
+    /// Spend the time left on deciding the whole numbers of a few items and weeks again, as long as costs fall.
+    #[serde(default)]
+    pub improve: bool,
 }
 
 /// Items whose quantities may change while the whole numbers of others are decided.

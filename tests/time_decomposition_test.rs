@@ -104,6 +104,26 @@ fn windows_give_valid_plans_close_to_the_optimum() {
 }
 
 #[test]
+fn improving_reaches_the_optimum_of_small_plans() {
+    let mut r = Random(7);
+    let (mut best, mut before, mut after) = (0.0, 0.0, 0.0);
+    for i in 0..6 {
+        let v = case(&mut r, 2);
+        // Without an overlap, the windows leave something to gain.
+        let mut windows = in_windows(&v, 1 + i % 2, 1);
+        let plain = run(&windows);
+        windows["config"]["time_decomposition"]["improve"] = json!(true);
+        let improved = run(&windows);
+        assert_whole_lots(&improved, 6);
+        let costs = [&run(&v), &plain, &improved].map(cost);
+        let slack = 1e-3 * costs[0].abs().max(1.0);
+        assert!(costs[0] <= costs[2] + slack && costs[2] <= costs[1] + slack, "case {i}: {costs:?}");
+        (best, before, after) = (best + costs[0], before + costs[1], after + costs[2]);
+    }
+    assert!(before > 1.001 * best && after - best < 0.5 * (before - best), "{best} {before} {after}");
+}
+
+#[test]
 fn all_items_can_be_planned_anew() {
     let mut v = in_windows(&case(&mut Random(7), 3), 2, 1);
     v["config"]["time_decomposition"]["replanned_items"] = json!("near");

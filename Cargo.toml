@@ -9,22 +9,29 @@ license = "MIT"
 [lib]
 name = "scm_lp_optimizer"
 path = "src/lib.rs"
+doctest = false
 
 [[bin]]
 name = "scm-lp-server"
 path = "src/bin/server.rs"
+test = false
 
 [[bin]]
 name = "scm-lp-cli"
 path = "src/bin/cli.rs"
+test = false
 
 [[test]]
 name = "all"
 path = "tests/all.rs"
 
-# Line numbers are enough for the tests, and the programs link and start faster.
+# Virus scanners read every new program before its first start: the tests are in few and small ones. The programs
+# and the documentation have no tests of their own (`test`, `doctest` above).
 [profile.dev]
 debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 [dependencies]
 clarabel = "0.9"

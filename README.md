@@ -641,6 +641,7 @@ scm-lp-optimizer/
 │   ├── data_dictionary.md             # 入出力マスタ・トランザクション全項目リファレンス
 │   ├── sap_apo_snp_gap_analysis.md    # SAP APO SNP オプティマイザとの機能比較
 │   ├── performance.md                 # 規模別・ソルバー別の計算時間
+│   ├── speedup_techniques.md          # 高速化の手法と効果
 │   └── cloud_run_deployment.md        # Cloud Run デプロイ手順・Python連携ガイド
 ├── examples/
 │   ├── benchmark.rs                   # 計算時間の計測 (cargo run --release --example benchmark)
@@ -685,6 +686,7 @@ scm-lp-optimizer/
 | [**データ辞書・スキーマ定義 (`docs/data_dictionary.md`)**](docs/data_dictionary.md) | 入力マスタ・トランザクション・`config` パラメータおよび出力 JSON の全フィールドの型・デフォルト値・業務上の意味 |
 | [**SAP APO SNP との機能比較 (`docs/sap_apo_snp_gap_analysis.md`)**](docs/sap_apo_snp_gap_analysis.md) | SAP APO SNP オプティマイザの50項目との対応状況と、残る不足 |
 | [**計算時間の計測 (`docs/performance.md`)**](docs/performance.md) | 規模別・ソルバー別の計算時間、優先順位で解くときの時間、ロットへの丸めの影響、計測プログラムの使い方。 |
+| [**高速化の手法と効果 (`docs/speedup_techniques.md`)**](docs/speedup_techniques.md) | 効果のあった手法、効果が無かった手法、残っている案 |
 | [**Cloud Run デプロイ・外部連携ガイド (`docs/cloud_run_deployment.md`)**](docs/cloud_run_deployment.md) | Docker ビルド、`gcloud run deploy` コマンド例、IAM 認証、Python クライアントや CLI サブプロセスからの連携実装パターン |
 
 ---
