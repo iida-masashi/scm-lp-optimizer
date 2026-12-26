@@ -104,6 +104,19 @@ fn windows_give_valid_plans_close_to_the_optimum() {
 }
 
 #[test]
+fn all_items_can_be_planned_anew() {
+    let mut v = in_windows(&case(&mut Random(7), 3), 2, 1);
+    v["config"]["time_decomposition"]["replanned_items"] = json!("near");
+    let near = run(&v);
+    v["config"]["time_decomposition"]["replanned_items"] = json!("all");
+    let all = run(&v);
+    assert_whole_lots(&near, 6);
+    assert_whole_lots(&all, 6);
+    v["config"]["time_decomposition"]["replanned_items"] = json!("some");
+    assert!(try_run(&v).is_err());
+}
+
+#[test]
 fn lines_planned_at_the_same_time_give_a_valid_plan() {
     let (mut v, second) = (case(&mut Random(11), 2), case(&mut Random(12), 2));
     // The same plant and warehouse with another line and items of its own; both lines draw on `R`.

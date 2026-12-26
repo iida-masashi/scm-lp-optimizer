@@ -13,7 +13,7 @@ use std::time::Instant;
 use crate::lp_model::{FormulatedLp, SparseRow};
 use crate::milp::binding_rows;
 use crate::run::RunControl;
-use crate::schema::{OptimizerError, SolverConfig, TimeDecomposition};
+use crate::schema::{OptimizerError, ReplannedItems, SolverConfig, TimeDecomposition};
 use crate::solver_clarabel::{solve_lp_clarabel, SolveResult};
 use crate::solver_highs::HighsRun;
 
@@ -344,7 +344,7 @@ pub fn solve(
             let last = after(WEEKS_AFTER);
             let solve_stage = |stage: &Stage| {
                 let whole = stage.whole();
-                let near = (!stage.whole_model).then(|| links.near(&whole));
+                let near = (!stage.whole_model && windows.replanned_items == ReplannedItems::Near).then(|| links.near(&whole));
                 let s = stage_lp(lp, integer_cols, &whole, &decided, if stage.whole_model { 0 } else { from }..last, near.as_ref(), &plan);
                 let mut run = HighsRun::new(&s.lp, &s.integer_cols, false, cfg.milp_relative_gap, 1, control.cancel_flag())?;
                 let r = run.solve(&s.lp, share)?;

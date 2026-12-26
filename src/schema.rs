@@ -277,6 +277,18 @@ pub struct TimeDecomposition {
     /// Default: half of the window.
     #[serde(default)]
     pub fixed_weeks: Option<usize>,
+    #[serde(default)]
+    pub replanned_items: ReplannedItems,
+}
+
+/// Items whose quantities may change while the whole numbers of others are decided.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReplannedItems {
+    /// Those that share a limit with them or are next to them in the supply chain.
+    #[default]
+    Near,
+    All,
 }
 
 impl TimeDecomposition {
