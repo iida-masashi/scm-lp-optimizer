@@ -24,6 +24,8 @@ impl<'a> HighsRun<'a> {
         })
     }
 
+    pub fn start_from(&mut self, _x: Vec<f64>) {}
+
     pub fn solve(&mut self, _lp: &FormulatedLp, _time_limit_secs: f64) -> Result<SolveResult, OptimizerError> {
         unreachable!("`new` never succeeds")
     }

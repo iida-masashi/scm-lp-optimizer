@@ -25,6 +25,16 @@ pub struct LineSetup {
     pub col: usize,
 }
 
+/// Setup state of an item on a line with `setup_carryover`.
+#[derive(Debug, Clone)]
+pub struct CarryCols {
+    pub p: usize,
+    /// Per week: 1 when a setup starts.
+    pub start: Vec<usize>,
+    /// Per week, and one more: 1 when the line is still set up from the week before.
+    pub carried: Vec<usize>,
+}
+
 /// Complete assembled matrix problem ready for an LP solver.
 #[derive(Debug, Clone, Default)]
 pub struct FormulatedLp {
@@ -54,8 +64,17 @@ pub struct FormulatedLp {
     pub procurement_weight: f64,
     /// `(pair, order week, column)` of the binaries that carry a fixed order cost (MILP).
     pub order_cols: Vec<(usize, usize, usize)>,
+    /// `(week, group)` of each integer column of the MILP, in the order of its `integer_cols`. The columns of a
+    /// group (an item at a location) depend on each other and have to be decided together.
+    pub integer_cells: Vec<(usize, usize)>,
+    /// `(column, week, pair)` of every quantity made, moved (by destination) or bought (MILP).
+    pub flow_cells: Vec<(usize, usize, usize)>,
+    /// `(week, pair, [stock at its end, shortage, safety stock missed])` (MILP).
+    pub stock_cells: Vec<(usize, usize, [usize; 3])>,
     /// Setup binaries per line, for items that also run on alternate lines (MILP).
     pub line_setups: Vec<LineSetup>,
+    /// Setup states on lines with `setup_carryover` (MILP).
+    pub carryover: Vec<CarryCols>,
     /// Columns of the limits that may be missed at a cost.
     pub soft: SoftCols,
     /// `(location, week) -> index into ub_rows` of the location capacity row.
@@ -66,7 +85,7 @@ pub struct FormulatedLp {
 
 impl FormulatedLp {
     /// Append a column `0..=ub` with objective coefficient `cost`.
-    pub(super) fn add_col(&mut self, ub: f64, cost: f64) -> usize {
+    pub(crate) fn add_col(&mut self, ub: f64, cost: f64) -> usize {
         self.bounds.push((0.0, ub));
         self.c.push(cost);
         self.num_vars += 1;
@@ -83,7 +102,7 @@ impl FormulatedLp {
     }
 
     /// Append `sum(terms) <= rhs`.
-    pub(super) fn add_ub_row(&mut self, terms: Vec<(usize, f64)>, rhs: f64) {
+    pub(crate) fn add_ub_row(&mut self, terms: Vec<(usize, f64)>, rhs: f64) {
         self.ub_rows.push(SparseRow { terms, rhs, bottleneck_desc: None });
     }
 

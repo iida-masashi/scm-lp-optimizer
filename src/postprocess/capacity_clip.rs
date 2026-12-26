@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use crate::lp_model::carryover::setup_capacity;
 use crate::lp_model::soft::units_per_capacity;
 use crate::lookups::round_down_to_lot;
 use crate::lp_model::{var_idx, FormulatedLp, LpModel, SLOT_P};
@@ -23,7 +24,12 @@ pub(super) struct LpUse {
     /// With demand classes: what the LP makes on the primary line, in whole lots. It is kept for each
     /// item before rounding surplus gets capacity, so that the priorities survive rounding.
     keep: HashMap<PairWeekKey, i64>,
+    /// What setups take from lines with `setup_carryover`.
+    setups: HashMap<(String, String, usize), f64>,
 }
+
+/// The solver keeps to a capacity up to its tolerance.
+const SETUP_SLACK: f64 = 1e-5;
 
 impl LpUse {
     pub(super) fn new(x: &[f64], lp: Option<&FormulatedLp>, model: &LpModel) -> Self {
@@ -62,7 +68,24 @@ impl LpUse {
                 }
             }
         }
+        for line in &model.carryover.lines {
+            for t in 0..model.t_len.min(model.discrete.setups) {
+                let started = lp.carryover.iter().filter(|c| {
+                    line.pairs.contains(&c.p) && !model.protected_p.contains(&(c.p, t)) && x[c.start[t]] > 0.5
+                });
+                let taken = started.map(|c| setup_capacity(model, &lp.line_mode, line, c.p)).sum();
+                out.setups.insert((line.location.clone(), line.line.clone(), t), taken);
+            }
+        }
         out
+    }
+
+    /// `capacity` left for production after the setups of the solver's solution.
+    fn after_setups(&self, loc: &str, line: &str, t: usize, capacity: f64) -> f64 {
+        match self.setups.get(&(loc.to_string(), line.to_string(), t)) {
+            Some(taken) => (capacity - taken + SETUP_SLACK).max(0.0),
+            None => capacity,
+        }
     }
 }
 
@@ -105,7 +128,7 @@ pub(super) fn clip_with_lp_use(prod_raw: &mut HashMap<PairWeekKey, i64>, model: 
             let group = Group { loc, line, pairs };
             clip_group(model, prod_raw, &mut load, &group, &Mode::Hours, lp_use);
         } else if model.lookups.line_capacity.contains_key(&(loc.clone(), line.clone())) {
-            let cap = |t: usize| (model.line_cap_at(loc, line, t) + extra(loc, line, t)) as i64;
+            let cap = |t: usize| lp_use.after_setups(loc, line, t, model.line_cap_at(loc, line, t) + extra(loc, line, t)) as i64;
             let group = Group { loc, line, pairs };
             clip_group(model, prod_raw, &mut load, &group, &Mode::Quantity(&cap), lp_use);
         }
@@ -202,6 +225,7 @@ fn clip_group(
             }
             Mode::Hours => {
                 let avail = model.line_hours_at(group.loc, group.line, t) + lp_use.overtime.get(&ukey).copied().unwrap_or(0.0);
+                let avail = lp_use.after_setups(group.loc, group.line, t, avail);
                 let hours_of = |p: usize| (qty_of(prod_raw, p) as f64) * per_unit[&p];
                 let total_hours: f64 = pairs.iter().map(|&p| hours_of(p)).sum();
                 if total_hours <= avail + 1e-9 {

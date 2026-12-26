@@ -10,7 +10,7 @@ use crate::lp_model::{var_idx, FormulatedLp, LpModel, SLOT_E, SLOT_P, SLOT_R, SL
 use crate::schema::ModelWarning;
 
 use super::lanes::{Lanes, LegKind};
-use super::{bom_out_qty, clip_transport_to_supply, transport_out_qty, PairWeekKey};
+use super::{bom_out_qty, clip_transport_to_supply, transport_out_qty, PairWeekKey, Runs};
 
 /// Integer plan being cut, plus the LP solution it was rounded from.
 pub(super) struct Plan<'a> {
@@ -21,6 +21,7 @@ pub(super) struct Plan<'a> {
     pub release_out: &'a mut HashMap<PairWeekKey, i64>,
     pub ship_out: &'a mut HashMap<PairWeekKey, i64>,
     pub lanes: &'a mut Lanes,
+    pub runs: &'a Runs,
     pub lp: Option<&'a FormulatedLp>,
     /// What the vehicles chosen by the MILP can carry ([`planned_vehicles`]).
     pub loaded: Vec<SharedLimit>,
@@ -70,12 +71,14 @@ pub(super) fn fit_to_limits(plan: &mut Plan<'_>, supply_warnings: &mut Vec<Model
         plan.cut_shared_limits();
         plan.cut_handling();
         plan.cut_receipts();
+        plan.runs.cut_to_lots(plan.model, plan.prod_raw);
         supply_warnings.clear();
         clip_transport_to_supply(
             plan.prod_raw,
             plan.replen_out,
             plan.ship_out,
             plan.lanes,
+            plan.runs,
             plan.x,
             plan.model,
             supply_warnings,
@@ -347,7 +350,7 @@ impl Plan<'_> {
                 m.demand[p][t]
                     + self.extra_out[p][t]
                     + m.projected_expiries.as_ref().map_or(0.0, |e| e[p][t])
-                    + bom_out_qty(m, self.prod_raw, p, t)
+                    + bom_out_qty(m, self.prod_raw, self.runs, p, t)
                     + transport_out_qty(m, self.lanes, self.ship_out, p, t)
             })
             .collect()

@@ -7,6 +7,8 @@
 //! ```
 //!
 //! `--classes N` plans with N demand classes in strict priority, `--seconds N` limits the search of `milp`.
+//! `--window N` solves `milp` in windows of N weeks and keeps `--fixed N` weeks of each.
+//! `--threads N` sets `highs_threads`.
 //! `--save FILE` writes the request instead of solving it. The same options always give the same data.
 
 use std::collections::HashMap;
@@ -148,7 +150,13 @@ fn main() {
     for (name, mut size) in sizes {
         size.classes = number("classes").unwrap_or(0);
         for solver in &solvers {
-            let v = request(size, solver, number("seconds").unwrap_or(60));
+            let mut v = request(size, solver, number("seconds").unwrap_or(60));
+            if let Some(threads) = number("threads") {
+                v["config"]["highs_threads"] = json!(threads);
+            }
+            if let Some(weeks) = number("window") {
+                v["config"]["time_decomposition"] = json!({"window_weeks": weeks, "fixed_weeks": number("fixed")});
+            }
             if let Some(file) = options.get("save") {
                 std::fs::write(file, v.to_string()).unwrap();
                 return;

@@ -133,7 +133,7 @@ pub(super) fn add_tier_columns(model: &LpModel, cfg: &SolverConfig, k: &Objectiv
         let kind = tiers.kind();
         for t in 0..model.t_len {
             let ((col, share), lots) = match tiers.source {
-                Source::Production => ((var_idx(tiers.p, t, SLOT_P, model.t_len), 1.0), model.production_lots(tiers.p, t)),
+                Source::Production => ((var_idx(tiers.p, t, SLOT_P, model.t_len), 1.0), model.run_lots(tiers.p, t)),
                 Source::Route(e) => (edge_flow(model, tr_base, e, t), model.route_lots(e, t)),
                 Source::Purchase => ((var_idx(tiers.p, t, SLOT_E, model.t_len), 1.0), model.procurement_lots(tiers.p, t)),
             };
@@ -153,7 +153,7 @@ pub(super) fn add_tier_columns(model: &LpModel, cfg: &SolverConfig, k: &Objectiv
                     });
                     let top = most[tiers.p].max(firm as f64).max(lots.0 as f64) + lots.1.max(1) as f64;
                     let reached = lp.add_col(1.0, 0.0);
-                    lp.soft.binaries.push(reached);
+                    lp.soft.binaries.push((t, reached));
                     lp.add_ub_row(vec![(over, 1.0), (reached, -(top - above).max(0.0))], 0.0);
                     lp.add_ub_row(vec![(over, 1.0), (col, -share), (reached, above)], 0.0);
                 }

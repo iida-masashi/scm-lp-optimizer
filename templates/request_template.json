@@ -53,6 +53,7 @@
       "shipping": null,
       "procurement": null
     },
+    "time_decomposition": null,
     "highs_threads": 1
   },
   "facts": [
@@ -82,7 +83,8 @@
       "overtime_cost": null,
       "max_overtime": null,
       "min_usage": null,
-      "min_usage_penalty": null
+      "min_usage_penalty": null,
+      "setup_carryover": false
     }
   ],
   "bom": [

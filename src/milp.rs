@@ -6,15 +6,17 @@
 //!     charged in the objective and `setup_time_hours` consuming line capacity,
 //! and solved with HiGHS (`highs` crate, branch & cut). Duals do not exist for a MILP,
 //! so bottlenecks are reported as binding rows with marginal value 1.0 (same as openSCM).
+//! Setups that last over several weeks are formulated in [`carryover`].
 
 use std::collections::HashMap;
 
 use crate::graph::supplier_to_consumer_order;
+use crate::lp_model::carryover;
 use crate::lp_model::{
-    var_idx, FormulatedLp, LineSetup, LpModel, SparseRow, SLOT_E, SLOT_P, SLOT_R,
+    var_idx, FormulatedLp, LineSetup, LpModel, SparseRow, SLOT_E, SLOT_I, SLOT_P, SLOT_R, SLOT_SS, SLOT_U,
 };
 use crate::lp_model::soft::units_per_capacity;
-use crate::schema::OptimizerError;
+use crate::schema::{Bottleneck, OptimizerError};
 use crate::solver_clarabel::SolveResult;
 use crate::solver_highs::HighsRun;
 
@@ -83,7 +85,7 @@ pub fn compute_milp_pair_ub(model: &LpModel) -> Vec<f64> {
                 extra += m * ub[dst];
             }
         }
-        ub[src] += extra;
+        ub[src] += extra + carryover::supply_beyond_need(model, src);
     }
     ub
 }
@@ -91,6 +93,8 @@ pub fn compute_milp_pair_ub(model: &LpModel) -> Vec<f64> {
 struct Builder<'a> {
     lp: &'a mut FormulatedLp,
     integer_cols: Vec<usize>,
+    /// Week and pair that the columns being added decide.
+    cell: (usize, usize),
 }
 
 impl Builder<'_> {
@@ -100,6 +104,7 @@ impl Builder<'_> {
         self.lp.bounds.push((lo, hi));
         self.lp.c.push(cost);
         self.integer_cols.push(j);
+        self.lp.integer_cells.push(self.cell);
         j
     }
     fn eq(&mut self, terms: Vec<(usize, f64)>, rhs: f64) {
@@ -151,7 +156,7 @@ impl Builder<'_> {
 
 /// Per-unit production upper bound in week `t` from the primary line / location capacity, used
 /// to tighten big-M. Skipped for SKUs with alternate lines (their output is not capped by one line).
-fn production_capacity_ub(model: &LpModel, lp_line_mode: &HashMap<(String, String), (bool, f64, f64)>, p: usize, t: usize) -> Option<f64> {
+pub(crate) fn production_capacity_ub(model: &LpModel, lp_line_mode: &HashMap<(String, String), (bool, f64, f64)>, p: usize, t: usize) -> Option<f64> {
     let pair = &model.all_pairs[p];
     let key = model.key(p);
     let lk = &model.lookups;
@@ -187,7 +192,7 @@ fn production_capacity_ub(model: &LpModel, lp_line_mode: &HashMap<(String, Strin
 
 /// Units of `p` that overtime can add in week `t`: its line's, or all lines' of the location when
 /// `p` has no line.
-fn overtime_ub(model: &LpModel, lp: &FormulatedLp, p: usize, t: usize) -> f64 {
+pub(crate) fn overtime_ub(model: &LpModel, lp: &FormulatedLp, p: usize, t: usize) -> f64 {
     let loc = &model.all_pairs[p].location;
     let line = model.lookups.sku_to_line.get(&model.key(p));
     lp.soft
@@ -208,7 +213,7 @@ fn overtime_ub(model: &LpModel, lp: &FormulatedLp, p: usize, t: usize) -> f64 {
 
 /// Setup time (hours) of one run expressed in the line row's unit: hours on an hours-mode line,
 /// `capacity / hours * setup_time` units on a quantity-mode line.
-fn setup_time_coeff(line_mode: Option<(bool, f64, f64)>, s_time: f64) -> f64 {
+pub(crate) fn setup_time_coeff(line_mode: Option<(bool, f64, f64)>, s_time: f64) -> f64 {
     let (tb, hrs, max_cap) = line_mode.unwrap_or((false, 0.0, 0.0));
     if tb {
         s_time
@@ -230,7 +235,7 @@ pub fn formulate_milp(model: &LpModel, mut lp: FormulatedLp) -> MilpFormulation 
     let pair_ub = compute_milp_pair_ub(model);
     let line_row_idx = lp.line_row_idx.clone();
     let line_mode = lp.line_mode.clone();
-    let mut b = Builder { lp: &mut lp, integer_cols: Vec::new() };
+    let mut b = Builder { lp: &mut lp, integer_cols: Vec::new(), cell: (0, 0) };
 
     for (p, pair) in model.all_pairs.iter().enumerate() {
         let horizon_ub = pair_ub[p].max(1.0);
@@ -240,6 +245,7 @@ pub fn formulate_milp(model: &LpModel, mut lp: FormulatedLp) -> MilpFormulation 
         if pair.can_replenish && ships_per_route(model, &b, p) {
             for &e in &model.edge_index.into[p] {
                 for t in 0..model.t_len {
+                    b.cell = (t, p);
                     let (s_min, s_lot) = model.route_lots(e, t);
                     let vi = b.lp.tr_base.unwrap_or(0) + e * model.t_len + t;
                     if !model.protected_r.contains(&(p, t)) && b.is_free(vi) {
@@ -249,6 +255,7 @@ pub fn formulate_milp(model: &LpModel, mut lp: FormulatedLp) -> MilpFormulation 
             }
         } else if pair.can_replenish {
             for t in 0..model.t_len {
+                b.cell = (t, p);
                 let (s_min, s_lot) = model.shipping_lots(p, t);
                 let vi = var_idx(p, t, SLOT_R, model.t_len);
                 if !model.protected_r.contains(&(p, t)) && b.is_free(vi) {
@@ -259,6 +266,7 @@ pub fn formulate_milp(model: &LpModel, mut lp: FormulatedLp) -> MilpFormulation 
         if pair.can_procure {
             let order_cost = model.fixed_order_cost.get(&p).map(|c| c * b.lp.procurement_weight);
             for t in 0..model.t_len {
+                b.cell = (t, p);
                 let (pr_min, pr_lot) = model.procurement_lots(p, t);
                 let vi = var_idx(p, t, SLOT_E, model.t_len);
                 if !b.is_free(vi) || model.protected_e.contains(&(p, t)) {
@@ -279,20 +287,41 @@ pub fn formulate_milp(model: &LpModel, mut lp: FormulatedLp) -> MilpFormulation 
         }
     }
 
-    // Whole vehicles, like whole lots, in the discrete weeks.
-    let vehicles: Vec<usize> = b
+    // Whole vehicles, like whole lots, in the discrete weeks, and the price steps.
+    let others: Vec<(usize, usize)> = b
         .lp
         .soft
         .vehicles
         .iter()
         .filter(|((_, ship), _)| *ship < model.discrete.shipping)
-        .flat_map(|(_, cols)| cols.iter().copied())
+        .flat_map(|((_, ship), cols)| cols.iter().map(|&col| (*ship, col)))
+        .chain(b.lp.soft.binaries.iter().copied())
         .collect();
-    b.integer_cols.extend(vehicles);
-    b.integer_cols.extend(&b.lp.soft.binaries);
+    for (week, col) in others {
+        b.integer_cols.push(col);
+        b.lp.integer_cells.push((week, model.n + col));
+    }
+    for (week, group, col) in carryover::add_columns(model, b.lp, &pair_ub) {
+        b.integer_cols.push(col);
+        b.lp.integer_cells.push((week, group));
+    }
+    b.lp.flow_cells = flow_cells(model, b.lp);
+    let stock = |p: usize, t: usize| (t, p, [SLOT_I, SLOT_U, SLOT_SS].map(|slot| var_idx(p, t, slot, model.t_len)));
+    b.lp.stock_cells = (0..model.n).flat_map(|p| (0..model.t_len).map(move |t| stock(p, t))).collect();
     add_fixed_material(model, b.lp);
     let integer_cols = b.integer_cols;
     MilpFormulation { lp, integer_cols, continuous: false }
+}
+
+fn flow_cells(model: &LpModel, lp: &FormulatedLp) -> Vec<(usize, usize, usize)> {
+    let t_len = model.t_len;
+    let own = (0..model.n).flat_map(|p| [SLOT_P, SLOT_R, SLOT_E].map(|slot| (var_idx(p, 0, slot, t_len), var_idx(p, 1, slot, t_len), p)));
+    let block = |base: Option<usize>, pairs: Vec<usize>| {
+        base.into_iter().flat_map(move |b| pairs.clone().into_iter().enumerate().map(move |(e, p)| (b + e * t_len, b + e * t_len + 1, p)))
+    };
+    let alternates = block(lp.pa_base, model.alt_line_edges.iter().map(|e| e.p).collect());
+    let routes = block(lp.tr_base, model.transport_edges.iter().map(|e| e.1).collect());
+    own.chain(alternates).chain(routes).flat_map(|(first, second, p)| (0..t_len).map(move |t| (first + t * (second - first), t, p))).collect()
 }
 
 /// Component quantities per run: `-fixed * Y` in the component's balance row.
@@ -379,7 +408,9 @@ fn add_production_structure(
         model.bom_fixed.iter().any(|(c, f)| f.iter().zip(&model.bom_consumers[c]).any(|(&q, e)| q > 0.0 && e.0 == p));
     let has_alt = model.alt_line_edges.iter().any(|e| e.p == p);
     let prim_line = lk.sku_to_line.get(&key);
-    for t in 0..t_len {
+    // Weeks in which a run can go on have their own columns, see `carryover`.
+    for t in (0..t_len).filter(|&t| !model.carries_setup(p, t)) {
+        b.cell = (t, p);
         let vi = var_idx(p, t, SLOT_P, t_len);
         let hi = b.lp.bounds[vi].1;
         let (mut p_min, p_lot) = model.production_lots(p, t);
@@ -430,6 +461,23 @@ fn add_production_structure(
             }
         }
     }
+}
+
+/// Limits that `x` uses up. A MILP has no duals, so each is reported with the marginal value 1.
+pub(crate) fn binding_rows(lp: &FormulatedLp, x: &[f64]) -> Vec<Bottleneck> {
+    let mut bottlenecks = Vec::new();
+    for row in &lp.ub_rows {
+        if let Some(ref desc) = row.bottleneck_desc {
+            if row.rhs <= 0.0 || row.rhs >= 1e15 {
+                continue;
+            }
+            let act: f64 = row.terms.iter().map(|&(j, v)| v * x[j]).sum();
+            if act >= row.rhs - 1e-4 {
+                bottlenecks.push(Bottleneck { description: desc.clone(), marginal_value: 1.0 });
+            }
+        }
+    }
+    bottlenecks
 }
 
 /// Solve a [`MilpFormulation`] with HiGHS (see [`HighsRun`]).

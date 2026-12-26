@@ -1,6 +1,6 @@
 //! Replacement of an item by its successor (`substitutions`).
 
-mod common;
+use crate::common;
 use common::*;
 use serde_json::{json, Value};
 

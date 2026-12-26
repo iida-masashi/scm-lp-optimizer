@@ -14,6 +14,8 @@ cargo run --release --example benchmark -- --items 60 --plants 3 --dcs 6 --weeks
 | `--items` `--plants` `--dcs` `--weeks` `--routes` | 規模を個別に指定する |
 | `--solver` | `lp`、`highs`、`milp`（カンマ区切り） |
 | `--classes N` | 需要区分を N 個にし、優先順位（`demand_priority: strict`）で計画する |
+| `--window N` `--fixed N` | `milp` を期間ごとに分けて解く（`time_decomposition`） |
+| `--threads N` | `highs_threads` |
 | `--seconds N` | `milp` と `highs` の制限時間（既定60秒） |
 | `--save FILE` | 計算せずに入力JSONを書き出す |
 
@@ -34,7 +36,20 @@ cargo run --release --example benchmark -- --items 60 --plants 3 --dcs 6 --weeks
 - 時間の95%以上は求解です。
 - 規模が大きいときは `lp`（内点法）の方が速く、medium では `highs`（単体法）の約3分の1です。
 - `milp` は small でも制限時間（10秒）内に最適と確認できません。10秒で得た解の費用は 294,586 で、整数の条件が無い `lp` の 280,459 との差は 5.0% です。
-- medium の `milp` は30秒では実用になる解に届きません（費用 127,915,767、`lp` は 5,240,090）。この規模では `milp_time_limit_secs` を長くするか、`discrete_weeks` で整数にする週を絞ってください。
+- medium の `milp` は、全期間を一度に解くと400秒でも実用になる解に届きません（費用 127,915,767、`lp` は 5,240,090）。この規模では `time_decomposition` で期間ごとに分けて解いてください（次の表）。`discrete_weeks` で整数にする週を絞る方法もあります。
+
+`milp` を期間ごとに分けて解いた結果です（`highs_threads: 8`）。
+
+| 規模 | 解き方 | 制限時間 | 求解 | ソルバーの解の費用 | 最終計画の費用 |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| small | 一度に解く | 10秒 | 10秒 | 294,586 | 294,781 |
+| small | `window_weeks: 2, fixed_weeks: 1` | 20秒 | 5秒 | 296,187 | 296,223 |
+| medium | 一度に解く | 400秒 | 400秒 | 127,915,767 | 129,390,764 |
+| medium | `window_weeks: 2, fixed_weeks: 1` | 400秒 | 388秒 | 5,832,987 | 5,890,735 |
+
+small のように一度に解ける規模では、分けずに解く方が良い計画になります。
+
+medium では `highs_threads` を2以上にしてください。`1` では400秒で最後まで解けず、一度に解いた場合と同じ計画（費用 127,915,767）になりました。
 
 ## 2. 優先順位で解くときの時間
 

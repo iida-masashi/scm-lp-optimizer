@@ -107,19 +107,19 @@ pub(super) fn plan_columns(model: &LpModel, lp: &FormulatedLp, x: &[f64], post: 
             }
         }
     }
-    let mut plan = PlanColumns { with_setups: with_setups(model, lp, &production), production };
+    let mut plan = PlanColumns { with_setups: with_setups(model, lp, post, &production), production };
     move_overload(model, lp, x, &mut plan);
-    plan.with_setups = with_setups(model, lp, &plan.production);
+    plan.with_setups = with_setups(model, lp, post, &plan.production);
     plan
 }
 
 /// `production` with the setup binaries that it needs.
-fn with_setups(model: &LpModel, lp: &FormulatedLp, production: &[f64]) -> Vec<f64> {
+fn with_setups(model: &LpModel, lp: &FormulatedLp, post: &PostprocessOutput, production: &[f64]) -> Vec<f64> {
     let t_len = model.t_len;
     let mut out = production.to_vec();
     let made = |p: usize, t: usize| production[var_idx(p, t, SLOT_P, t_len)];
     for &(p, t, col) in &lp.setup_cols {
-        out[col] = (made(p, t) > 0.0) as i32 as f64;
+        out[col] = post.runs.starts(&post.prod_raw, p, t) as i32 as f64;
     }
     let on_line = |e: usize, t: usize| lp.pa_base.map_or(0.0, |base| production[base + e * t_len + t]);
     for s in &lp.line_setups {
